@@ -103,6 +103,8 @@ def extract_usage(rec: dict) -> Optional[dict]:
         if md is None:
             return None
         usage = (md.get("data", {}) or {}).get("usage", {}) or {}
+        if not usage:
+            return None
         stop = ((md.get("data", {}) or {}).get("delta", {}) or {}).get("stop_reason")
         msg = ((ms or {}).get("data", {}) or {}).get("message", {}) or {}
         return _usage_row(usage, stop, msg.get("id"), msg.get("model"))

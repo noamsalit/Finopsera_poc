@@ -56,3 +56,33 @@ def test_record_meta_fields():
 def test_dedupe_key_falls_back_to_hash():
     rec = {"response": {"headers": {}}}
     assert parse.dedupe_key(rec, "the-raw-line").startswith("sha1:")
+
+
+def test_iter_records_skips_malformed_lines(tmp_path):
+    p = tmp_path / "sample.jsonl"
+    p.write_text(
+        '{"ts": 1, "request": {"path": "/x"}}\n'
+        '\n'
+        'not-json-at-all\n'
+        '{"ts": 2, "request": {"path": "/y"}}\n',
+        encoding="utf-8",
+    )
+    out = list(parse.iter_records(str(p)))
+    assert len(out) == 2                     # blank + malformed skipped
+    raw0, rec0 = out[0]
+    assert isinstance(rec0, dict) and rec0["ts"] == 1
+    assert raw0 == '{"ts": 1, "request": {"path": "/x"}}'
+    assert out[1][1]["ts"] == 2
+
+
+def test_is_message_call_requires_200():
+    assert parse.is_message_call({"request": {"path": "/v1/messages"},
+                                  "response": {"status": 500}}) is False
+
+
+def test_extract_usage_streaming_empty_usage_returns_none():
+    rec = {"ts": 1, "request": {"path": "/v1/messages"},
+           "response": {"status": 200, "is_stream": True, "sse_events": [
+               {"event": "message_start", "data": {"message": {"id": "m", "model": "x", "usage": {}}}},
+               {"event": "message_delta", "data": {"delta": {"stop_reason": "end_turn"}, "usage": {}}}]}}
+    assert parse.extract_usage(rec) is None
