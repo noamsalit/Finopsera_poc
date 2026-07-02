@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:17
+    container_name: finops-postgres
+    environment:
+      POSTGRES_DB: finops
+      POSTGRES_USER: finops
+      POSTGRES_PASSWORD: finops
+    ports:
+      - "5432:5432"
+    volumes:
+      - finops-pgdata:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U finops -d finops"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  finops-pgdata:
