@@ -1,5 +1,4 @@
 import json
-import os
 
 import psycopg
 import pytest
@@ -52,6 +51,9 @@ def test_load_inserts_expected_rows(dsn, tmp_path):
         assert cur.fetchone() == (37, 229)
         cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2
+        cur.execute("select message_id, turn_index from token_counters "
+                    "where session_id=%s order by turn_index", (SESSION,))
+        assert cur.fetchall() == [("msg_test1", 1), ("msg_test2", 2)]
 
 
 def test_load_is_idempotent(dsn, tmp_path):
