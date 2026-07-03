@@ -10,13 +10,13 @@ loader itself was built: `parse.py` (pure, tested standalone) before
 ## The worker: `find_ticket_ids` (pure function, no DB)
 
 ```
-find_ticket_ids(pieces: list[(turn_index: int, text: str)], patterns: list[re.Pattern]) -> list[{ticket_id, count, first_turn_index}]
+find_ticket_ids(pieces: list[(raw_id: int, text: str)], patterns: list[re.Pattern]) -> list[{ticket_id, count, first_raw_id}]
 ```
 
 - **Source-agnostic.** Doesn't know or care whether a `text` piece came from
   conversation prose or a tool call — that distinction is entirely the
   caller's concern. The worker just matches text.
-- **One `(turn_index, text)` pair per turn per source-stream** it's called
+- **One `(raw_id, text)` pair per turn per source-stream** it's called
   with — all relevant content within a turn is concatenated into one string,
   not split into one pair per content-block. `count` therefore means "number
   of turns this ticket appeared in", not raw regex-match occurrences (avoids
@@ -24,9 +24,13 @@ find_ticket_ids(pieces: list[(turn_index: int, text: str)], patterns: list[re.Pa
   pasted log).
 - **`ticket_id` normalized to uppercase** as the grouping/dedup key
   (`proj-123` and `PROJ-123` collapse into one entry).
-- **`first_turn_index`** = the smallest `turn_index` among the pieces that
-  matched. `turn_index` is caller-supplied — the worker has no opinion on
-  where it comes from.
+- **`first_raw_id`** = the smallest `raw_id` among the pieces that matched.
+  `raw_id` is caller-supplied — the worker has no opinion on where it comes
+  from. It's an opaque `raw_data.id` value, **not** an ordinal/turn-position:
+  it was chosen as the standardized per-piece identifier specifically because
+  it matches what `turn_classification` actually stores as its foreign key
+  and is available immediately on insert, with no dependency on the
+  `token_counters.turn_index` finalize step.
 - **`patterns`** supplied by the caller, pre-compiled — supports multiple
   project-key formats at once (e.g. `PROJ-123`, `JIRA-4567`).
 - No DB access, no session/task/classification concepts, no knowledge of
@@ -45,17 +49,18 @@ gets designed:
   *new* content per turn.
 - **What counts as "prose" vs "tool" content** — which content-block types
   feed which stream (e.g. does the system prompt count as prose?).
-- **Where `turn_index` actually comes from** — it only exists in
-  `token_counters` (computed for `/v1/messages` rows), so pulling it
-  requires a join, and there's a decision needed for `raw_data` rows that
-  aren't message calls.
+- **`raw_id` is the standardized per-piece identifier going forward.** It was
+  chosen over `token_counters.turn_index` precisely because it's available
+  directly on every `raw_data` row (no join required, no dependency on the
+  `turn_index` finalize step) and it's what `turn_classification` already
+  uses as its foreign key.
 - **Where regex patterns come from for a real run** — decided: a quick env
   var for now (fast/good-enough for POC), read and compiled by whatever
   calls the worker.
 - **Writing results into `sessions.task_ids`** — the column already exists
   (`jsonb`, per `01-database.md`), but the shape of what's stored inside it
   (a flat ticket-ID list vs. a list of `{ticket_id, source, count,
-  first_turn_index}` vote objects) isn't decided.
+  first_raw_id}` vote objects) isn't decided.
 - **Table-ownership mapping** for the other mechanisms (#3–#6) — still
   applies eventually; not drafted here since this doc is worker-scoped now.
 

@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Implement `find_ticket_ids`, a small pure function that scans caller-supplied conversation-turn text for ticket-key patterns (e.g. `PROJ-123`) and returns which ticket IDs appeared, how many distinct turns each appeared in, and the earliest turn each first appeared in.
+**Goal:** Implement `find_ticket_ids`, a small pure function that scans caller-supplied conversation-turn text for ticket-key patterns (e.g. `PROJ-123`) and returns which ticket IDs appeared, how many distinct turns each appeared in, and the earliest raw_data row (`raw_id`) each first appeared in.
 
-**Architecture:** One new module, `workers/ticket_id.py`, containing a single function with zero DB/session/classification knowledge — it only knows about `(turn_index, text)` pairs and regex patterns. This mirrors the loader's existing split of pure logic (`loader/parse.py`) from DB-facing code (`loader/load.py`): this task builds the pure half only. The DB-facing orchestrator that will feed this worker real data is explicitly out of scope — see `docs/specs/02-ticket-correlation.md`.
+**Architecture:** One new module, `workers/ticket_id.py`, containing a single function with zero DB/session/classification knowledge — it only knows about `(raw_id, text)` pairs and regex patterns. This mirrors the loader's existing split of pure logic (`loader/parse.py`) from DB-facing code (`loader/load.py`): this task builds the pure half only. The DB-facing orchestrator that will feed this worker real data is explicitly out of scope — see `docs/specs/02-ticket-correlation.md`.
 
 **Tech Stack:** Python 3.12 (existing `.venv` at `llm-traffic-lab/attribution/.venv`, already has `pytest` installed via `loader/requirements.txt` — no new dependencies needed), standard library `re`.
 
@@ -12,12 +12,12 @@
 
 - **Design source:** `llm-traffic-lab/attribution/docs/specs/02-ticket-correlation.md` — this plan implements the worker contract from that doc exactly. If anything here conflicts with that doc, the doc wins and the conflict should be flagged, not silently resolved.
 - Function signature: `find_ticket_ids(pieces: list[tuple[int, str]], patterns: list[re.Pattern]) -> list[dict]`.
-- `pieces` is a list of `(turn_index, text)` tuples — **not required to be sorted** by `turn_index`. The function must not assume input order.
-- Each returned entry is a `dict` with exactly three keys: `"ticket_id"`, `"count"`, `"first_turn_index"`.
+- `pieces` is a list of `(raw_id, text)` tuples — **not required to be sorted** by `raw_id`. The function must not assume input order. `raw_id` is the caller-supplied `raw_data.id` this piece of text came from — an opaque row identifier, not an ordinal/turn-position.
+- Each returned entry is a `dict` with exactly three keys: `"ticket_id"`, `"count"`, `"first_raw_id"`.
 - `ticket_id` is the **uppercased** form of the matched text (e.g. `proj-123` and `PROJ-123` both become `"PROJ-123"` and collapse into one entry). The returned `ticket_id` is always this normalized uppercase form — original casing is not preserved separately.
 - `count` = the number of **distinct pieces (turns)** a ticket ID appeared in — not the number of raw regex matches. If the same ticket ID appears 3 times within one piece's text, that piece contributes 1 to `count`, not 3.
-- `first_turn_index` = the minimum `turn_index` among all pieces where that ticket ID appeared.
-- The result list is sorted ascending by `first_turn_index`. Ties (two ticket IDs first appearing in the same turn) keep the order they were first encountered while scanning `pieces` in the order given.
+- `first_raw_id` = the minimum `raw_id` among all pieces where that ticket ID appeared.
+- The result list is sorted ascending by `first_raw_id`. Ties (two ticket IDs first appearing via the same `raw_id`) keep the order they were first encountered while scanning `pieces` in the order given.
 - `patterns` are supplied by the caller **already compiled** (`re.Pattern` objects) — the function never compiles a pattern itself. Multiple patterns may be supplied at once (e.g. one for `PROJ-\d+`, one for `JIRA-\d+`); a match from any pattern counts.
 - No DB access, no imports of `psycopg`, no reference to `session_id`, `sessions`, `raw_data`, or any other DB concept anywhere in `workers/ticket_id.py`.
 - Do not build a caller/orchestrator, a CLI entry point, or any pattern-loading (env var, config file) logic in this task — those are explicitly deferred to a later step per `docs/specs/02-ticket-correlation.md`.
@@ -59,7 +59,7 @@ PATTERN = re.compile(r"\b[A-Z][A-Z0-9]{1,9}-\d+\b", re.IGNORECASE)
 def test_single_match_single_turn():
     pieces = [(1, "Let's fix PROJ-123 today.")]
     result = find_ticket_ids(pieces, [PATTERN])
-    assert result == [{"ticket_id": "PROJ-123", "count": 1, "first_turn_index": 1}]
+    assert result == [{"ticket_id": "PROJ-123", "count": 1, "first_raw_id": 1}]
 
 
 def test_no_match_returns_empty_list():
@@ -76,16 +76,16 @@ def test_empty_pieces_returns_empty_list():
 def test_case_normalized_for_dedup():
     pieces = [(1, "working on proj-123"), (2, "still on PROJ-123")]
     result = find_ticket_ids(pieces, [PATTERN])
-    assert result == [{"ticket_id": "PROJ-123", "count": 2, "first_turn_index": 1}]
+    assert result == [{"ticket_id": "PROJ-123", "count": 2, "first_raw_id": 1}]
 
 
 def test_count_is_distinct_turns_not_raw_occurrences():
     pieces = [(1, "PROJ-123 PROJ-123 PROJ-123 all in one turn")]
     result = find_ticket_ids(pieces, [PATTERN])
-    assert result == [{"ticket_id": "PROJ-123", "count": 1, "first_turn_index": 1}]
+    assert result == [{"ticket_id": "PROJ-123", "count": 1, "first_raw_id": 1}]
 
 
-def test_multiple_distinct_tickets_sorted_by_first_turn_index():
+def test_multiple_distinct_tickets_sorted_by_first_raw_id():
     pieces = [
         (3, "mentions JIRA-42 here"),
         (1, "starts with PROJ-9"),
@@ -93,15 +93,15 @@ def test_multiple_distinct_tickets_sorted_by_first_turn_index():
     ]
     result = find_ticket_ids(pieces, [PATTERN])
     assert result == [
-        {"ticket_id": "PROJ-9", "count": 1, "first_turn_index": 1},
-        {"ticket_id": "JIRA-42", "count": 2, "first_turn_index": 3},
+        {"ticket_id": "PROJ-9", "count": 1, "first_raw_id": 1},
+        {"ticket_id": "JIRA-42", "count": 2, "first_raw_id": 3},
     ]
 
 
-def test_first_turn_index_correct_with_out_of_order_pieces():
-    pieces = [(10, "PROJ-1 mentioned late"), (2, "PROJ-1 mentioned early")]
+def test_first_raw_id_correct_with_out_of_order_pieces():
+    pieces = [(10, "PROJ-1 from raw_data row 10"), (2, "PROJ-1 from raw_data row 2")]
     result = find_ticket_ids(pieces, [PATTERN])
-    assert result == [{"ticket_id": "PROJ-1", "count": 2, "first_turn_index": 2}]
+    assert result == [{"ticket_id": "PROJ-1", "count": 2, "first_raw_id": 2}]
 
 
 def test_multiple_patterns_supported_at_once():
@@ -110,8 +110,8 @@ def test_multiple_patterns_supported_at_once():
     pieces = [(1, "JIRA-7 and PROJ-8 both mentioned")]
     result = find_ticket_ids(pieces, [jira_pattern, proj_pattern])
     assert result == [
-        {"ticket_id": "JIRA-7", "count": 1, "first_turn_index": 1},
-        {"ticket_id": "PROJ-8", "count": 1, "first_turn_index": 1},
+        {"ticket_id": "JIRA-7", "count": 1, "first_raw_id": 1},
+        {"ticket_id": "PROJ-8", "count": 1, "first_raw_id": 1},
     ]
 
 
@@ -149,17 +149,20 @@ deliberately deferred to a future orchestrator.
 def find_ticket_ids(pieces, patterns):
     """Match ticket-key patterns against caller-supplied conversation pieces.
 
-    pieces: list of (turn_index: int, text: str) — not required to be sorted.
+    pieces: list of (raw_id: int, text: str) — not required to be sorted.
+        `raw_id` is the caller-supplied `raw_data.id` this piece of text came
+        from. It's an opaque row identifier, not an ordinal/turn-position —
+        the worker only uses it as a sortable, comparable value.
     patterns: list of pre-compiled re.Pattern objects.
 
-    Returns a list of {"ticket_id", "count", "first_turn_index"} dicts,
-    sorted ascending by first_turn_index. `count` is the number of distinct
+    Returns a list of {"ticket_id", "count", "first_raw_id"} dicts,
+    sorted ascending by first_raw_id. `count` is the number of distinct
     pieces (turns) the ticket appeared in, not raw regex-match occurrences.
     `ticket_id` is uppercased for grouping/dedup.
     """
     seen = {}
 
-    for turn_index, text in pieces:
+    for raw_id, text in pieces:
         matched_this_piece = []
         for pattern in patterns:
             for match in pattern.finditer(text):
@@ -169,20 +172,20 @@ def find_ticket_ids(pieces, patterns):
 
         for ticket_id in matched_this_piece:
             if ticket_id not in seen:
-                seen[ticket_id] = {"count": 0, "first_turn_index": turn_index}
+                seen[ticket_id] = {"count": 0, "first_raw_id": raw_id}
             seen[ticket_id]["count"] += 1
-            if turn_index < seen[ticket_id]["first_turn_index"]:
-                seen[ticket_id]["first_turn_index"] = turn_index
+            if raw_id < seen[ticket_id]["first_raw_id"]:
+                seen[ticket_id]["first_raw_id"] = raw_id
 
     results = [
         {
             "ticket_id": ticket_id,
             "count": data["count"],
-            "first_turn_index": data["first_turn_index"],
+            "first_raw_id": data["first_raw_id"],
         }
         for ticket_id, data in seen.items()
     ]
-    results.sort(key=lambda entry: entry["first_turn_index"])
+    results.sort(key=lambda entry: entry["first_raw_id"])
     return results
 ```
 
