@@ -1,4 +1,4 @@
--- Token-attribution phase 1 schema. See attribution/01-database.md.
+-- Token-attribution phase 1 schema. See attribution/docs/specs/01-database.md.
 
 create table if not exists sessions (
   session_id     text primary key,           -- x-claude-code-session-id (NOT random)
