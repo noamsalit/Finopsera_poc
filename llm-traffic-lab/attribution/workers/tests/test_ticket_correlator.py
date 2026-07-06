@@ -128,3 +128,52 @@ def test_raises_clear_error_when_parsed_output_is_none():
 
     with pytest.raises(ValueError, match="parsed output"):
         correlator.correlate([(1, "text")], CANDIDATES)
+
+
+def test_multiple_pieces_joined_in_order_with_blank_line_separator():
+    client = FakeClient([0.1, 0.2])
+    correlator = TicketCorrelator(client)
+
+    correlator.correlate(
+        [(1, "first turn text"), (2, "second turn text"), (3, "third turn text")],
+        CANDIDATES,
+    )
+
+    prompt = client.messages.last_call_kwargs["messages"][0]["content"]
+    assert "first turn text\n\nsecond turn text\n\nthird turn text" in prompt
+
+
+def test_pieces_order_preserved_regardless_of_raw_id_values():
+    client = FakeClient([0.1, 0.2])
+    correlator = TicketCorrelator(client)
+
+    correlator.correlate(
+        [(99, "later raw_id but listed first"), (2, "earlier raw_id but listed second")],
+        CANDIDATES,
+    )
+
+    prompt = client.messages.last_call_kwargs["messages"][0]["content"]
+    first_index = prompt.index("later raw_id but listed first")
+    second_index = prompt.index("earlier raw_id but listed second")
+    assert first_index < second_index
+
+
+def test_empty_pieces_with_nonempty_candidates_still_calls_client():
+    client = FakeClient([0.1, 0.2])
+    correlator = TicketCorrelator(client)
+
+    result = correlator.correlate([], CANDIDATES)
+
+    assert client.messages.last_call_kwargs is not None
+    assert len(result) == 2
+
+
+def test_empty_string_piece_text_does_not_break_prompt_building():
+    client = FakeClient([0.1, 0.2])
+    correlator = TicketCorrelator(client)
+
+    result = correlator.correlate([(1, ""), (2, "actual content")], CANDIDATES)
+
+    prompt = client.messages.last_call_kwargs["messages"][0]["content"]
+    assert "actual content" in prompt
+    assert len(result) == 2
