@@ -80,11 +80,17 @@ class TicketCorrelator:
 - **Schema hardening, continued from item #3's lesson:** the candidate set
   is variable-length (unlike `ActivityBucket`'s fixed 7 members), so the
   "one required field per key" trick is applied **dynamically** — build
-  the Pydantic model at call time with one required `float` field named
-  after each candidate's `ticket_id` (e.g. via `pydantic.create_model`).
+  the Pydantic model at call time with one required `float` field per
+  candidate, named by **index** (`ticket_0`, `ticket_1`, ...) via
+  `pydantic.create_model`, not named after the candidate's `ticket_id`
+  itself. Index-based naming is required because real ticket IDs (e.g.
+  `PROJ-123`) contain characters like `-` that aren't valid Python
+  identifiers, so they can't be used directly as Pydantic field names.
   This keeps the same structural guarantee (every candidate scored exactly
   once, enforced at parse time, no manual completeness checking) even
-  though the field set isn't known until the call is made.
+  though the field set isn't known until the call is made — the mapping
+  back from each `ticket_N` field to its real `ticket_id` is carried by
+  matching field order to candidate order (`zip`), not by the field name.
 - **Empty-candidates short-circuit:** if `candidates` is empty, `correlate`
   returns `[]` immediately without calling the LLM — there's nothing to
   score, and a zero-field dynamic model would be a degenerate case not
