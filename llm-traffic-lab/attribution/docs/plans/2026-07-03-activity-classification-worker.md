@@ -54,6 +54,7 @@ Expected: pydantic installs successfully into the existing venv (or reports alre
 Create `llm-traffic-lab/attribution/workers/tests/test_activity_classifier.py`:
 
 ```python
+import pydantic
 import pytest
 
 from workers.activity_classifier import (
@@ -174,8 +175,6 @@ def test_propagates_client_errors_without_retry():
 
 
 def test_classification_result_requires_all_seven_buckets():
-    import pydantic
-
     incomplete = {
         bucket.value: 0.1
         for bucket in ActivityBucket
@@ -183,6 +182,14 @@ def test_classification_result_requires_all_seven_buckets():
     }
     with pytest.raises(pydantic.ValidationError):
         ClassificationResult(**incomplete)
+
+
+def test_raises_clear_error_when_parsed_output_is_none():
+    client = FakeClient(None)
+    classifier = ActivityClassifier(client)
+
+    with pytest.raises(ValueError, match="parsed output"):
+        classifier.classify("", [(1, "text")])
 ```
 
 - [ ] **Step 3: Run tests to verify they fail**
@@ -212,7 +219,7 @@ what is deliberately deferred to a future orchestrator.
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ActivityBucket(str, Enum):
@@ -258,13 +265,13 @@ BUCKET_DESCRIPTIONS = {
 
 
 class ClassificationResult(BaseModel):
-    research: float
-    development: float
-    debugging: float
-    planning_design: float
-    operations: float
-    administration: float
-    unclassified: float
+    research: float = Field(ge=0.0, le=1.0)
+    development: float = Field(ge=0.0, le=1.0)
+    debugging: float = Field(ge=0.0, le=1.0)
+    planning_design: float = Field(ge=0.0, le=1.0)
+    operations: float = Field(ge=0.0, le=1.0)
+    administration: float = Field(ge=0.0, le=1.0)
+    unclassified: float = Field(ge=0.0, le=1.0)
 
 
 class ActivityClassifier:
@@ -287,6 +294,10 @@ class ActivityClassifier:
             output_format=ClassificationResult,
         )
         result = response.parsed_output
+        if result is None:
+            raise ValueError(
+                "classification response had no parsed output (refusal or parse failure)"
+            )
         classifications = [
             {"bucket": bucket.value, "confidence": getattr(result, bucket.value)}
             for bucket in ActivityBucket

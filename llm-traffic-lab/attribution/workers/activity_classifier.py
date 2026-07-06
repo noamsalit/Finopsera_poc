@@ -10,7 +10,7 @@ what is deliberately deferred to a future orchestrator.
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ActivityBucket(str, Enum):
@@ -56,13 +56,13 @@ BUCKET_DESCRIPTIONS = {
 
 
 class ClassificationResult(BaseModel):
-    research: float
-    development: float
-    debugging: float
-    planning_design: float
-    operations: float
-    administration: float
-    unclassified: float
+    research: float = Field(ge=0.0, le=1.0)
+    development: float = Field(ge=0.0, le=1.0)
+    debugging: float = Field(ge=0.0, le=1.0)
+    planning_design: float = Field(ge=0.0, le=1.0)
+    operations: float = Field(ge=0.0, le=1.0)
+    administration: float = Field(ge=0.0, le=1.0)
+    unclassified: float = Field(ge=0.0, le=1.0)
 
 
 class ActivityClassifier:
@@ -85,6 +85,10 @@ class ActivityClassifier:
             output_format=ClassificationResult,
         )
         result = response.parsed_output
+        if result is None:
+            raise ValueError(
+                "classification response had no parsed output (refusal or parse failure)"
+            )
         classifications = [
             {"bucket": bucket.value, "confidence": getattr(result, bucket.value)}
             for bucket in ActivityBucket

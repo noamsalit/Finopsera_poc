@@ -1,3 +1,4 @@
+import pydantic
 import pytest
 
 from workers.activity_classifier import (
@@ -118,8 +119,6 @@ def test_propagates_client_errors_without_retry():
 
 
 def test_classification_result_requires_all_seven_buckets():
-    import pydantic
-
     incomplete = {
         bucket.value: 0.1
         for bucket in ActivityBucket
@@ -127,3 +126,11 @@ def test_classification_result_requires_all_seven_buckets():
     }
     with pytest.raises(pydantic.ValidationError):
         ClassificationResult(**incomplete)
+
+
+def test_raises_clear_error_when_parsed_output_is_none():
+    client = FakeClient(None)
+    classifier = ActivityClassifier(client)
+
+    with pytest.raises(ValueError, match="parsed output"):
+        classifier.classify("", [(1, "text")])
