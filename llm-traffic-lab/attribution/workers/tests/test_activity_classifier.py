@@ -3,7 +3,6 @@ import pytest
 from workers.activity_classifier import (
     ActivityBucket,
     ActivityClassifier,
-    BucketConfidence,
     ClassificationResult,
 )
 
@@ -41,11 +40,8 @@ class RaisingClient:
 def _result_with(overrides: dict) -> ClassificationResult:
     """Build a ClassificationResult covering all 7 buckets, defaulting
     every bucket to 0.1 confidence except the ones in `overrides`."""
-    classifications = [
-        BucketConfidence(bucket=bucket, confidence=overrides.get(bucket, 0.1))
-        for bucket in ActivityBucket
-    ]
-    return ClassificationResult(classifications=classifications)
+    values = {bucket.value: overrides.get(bucket, 0.1) for bucket in ActivityBucket}
+    return ClassificationResult(**values)
 
 
 def test_returns_all_seven_buckets_sorted_descending_by_confidence():
@@ -119,3 +115,15 @@ def test_propagates_client_errors_without_retry():
 
     with pytest.raises(RuntimeError, match="API call failed"):
         classifier.classify("", [(1, "text")])
+
+
+def test_classification_result_requires_all_seven_buckets():
+    import pydantic
+
+    incomplete = {
+        bucket.value: 0.1
+        for bucket in ActivityBucket
+        if bucket != ActivityBucket.UNCLASSIFIED
+    }
+    with pytest.raises(pydantic.ValidationError):
+        ClassificationResult(**incomplete)

@@ -55,13 +55,14 @@ BUCKET_DESCRIPTIONS = {
 }
 
 
-class BucketConfidence(BaseModel):
-    bucket: ActivityBucket
-    confidence: float
-
-
 class ClassificationResult(BaseModel):
-    classifications: list[BucketConfidence]
+    research: float
+    development: float
+    debugging: float
+    planning_design: float
+    operations: float
+    administration: float
+    unclassified: float
 
 
 class ActivityClassifier:
@@ -85,8 +86,8 @@ class ActivityClassifier:
         )
         result = response.parsed_output
         classifications = [
-            {"bucket": bc.bucket.value, "confidence": bc.confidence}
-            for bc in result.classifications
+            {"bucket": bucket.value, "confidence": getattr(result, bucket.value)}
+            for bucket in ActivityBucket
         ]
         classifications.sort(key=lambda entry: entry["confidence"], reverse=True)
         return classifications
