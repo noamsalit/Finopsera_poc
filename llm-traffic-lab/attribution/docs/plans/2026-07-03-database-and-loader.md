@@ -8,7 +8,7 @@
 
 **Tech Stack:** Docker Compose, PostgreSQL 17, Python 3.12 (installed via winget), psycopg 3, pytest — deps isolated in a project venv (Task 0).
 
-**Design source:** `llm-traffic-lab/attribution/01-database.md` (decisions), verified against real records in `data/mitm-subscription.jsonl`.
+**Design source:** `llm-traffic-lab/attribution/docs/specs/01-database.md` (decisions), verified against real records in `data/mitm-subscription.jsonl`.
 
 ## Global Constraints
 
@@ -134,7 +134,7 @@ volumes:
 
 Create `attribution/sql/001_schema.sql`:
 ```sql
--- Token-attribution phase 1 schema. See attribution/01-database.md.
+-- Token-attribution phase 1 schema. See attribution/docs/specs/01-database.md.
 
 create table if not exists sessions (
   session_id     text primary key,           -- x-claude-code-session-id (NOT random)
