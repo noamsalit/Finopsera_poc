@@ -15,7 +15,7 @@ from psycopg.types.json import Jsonb
 
 DEFAULT_DSN = os.environ.get(
     "FINOPS_DSN",
-    "host=localhost port=5432 dbname=finops user=finops password=finops",
+    "host=localhost port=5432 dbname=finops user=finops password=finops connect_timeout=3",
 )
 
 _conn: Optional["psycopg.Connection"] = None

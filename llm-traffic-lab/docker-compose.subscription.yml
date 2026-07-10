@@ -13,12 +13,16 @@ services:
       - DATA_DIR=/data
       - HOST_FILTER=api.anthropic.com
       - REDACT_SECRETS=true
-      - FINOPS_DSN=host=host.docker.internal port=5432 dbname=finops user=finops password=finops
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - FINOPS_DSN=host=postgres port=5432 dbname=finops user=finops password=finops connect_timeout=3
+    networks:
+      - finops-net
     volumes:
       - ./mitmproxy/addon.py:/addon/addon.py:ro
       - ./mitmproxy/db.py:/addon/db.py:ro
       - ./mitmproxy/certs:/home/mitmproxy/.mitmproxy
       - ./data:/data
     restart: unless-stopped
+
+networks:
+  finops-net:
+    external: true

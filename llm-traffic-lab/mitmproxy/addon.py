@@ -15,11 +15,12 @@ live token streaming will appear in bursts rather than token-by-token. Faithful
 for capture; slightly less smooth for interactive use.
 """
 import json
+import logging
 import os
 import time
 from pathlib import Path
 
-from mitmproxy import ctx, http
+from mitmproxy import http
 
 import db
 
@@ -117,4 +118,4 @@ def response(flow: http.HTTPFlow) -> None:
         db.ingest(rec)
     except Exception as exc:
         _write_jsonl(rec)
-        ctx.log.warn(f"mitm-subscription: DB insert failed ({exc}); wrote fallback to {LOG_FILE}")
+        logging.warning("mitm-subscription: DB insert failed (%s); wrote fallback to %s", exc, LOG_FILE)

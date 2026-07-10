@@ -16,6 +16,12 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - finops-net
 
 volumes:
   finops-pgdata:
+
+networks:
+  finops-net:
+    name: finops-net
