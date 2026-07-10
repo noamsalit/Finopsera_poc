@@ -25,12 +25,11 @@ Fill these in for whichever server you're testing against.
 | Node.js | needed — `claude` is a Node binary and reads `NODE_EXTRA_CA_CERTS` | same |
 | `psql` or `docker compose exec` | either works; examples below use `docker compose exec` so no local `psql` install is required | same |
 
-**Known gap:** the README (`llm-traffic-lab/README.md:141`) references
-`scripts/use-mitm-subscription.ps1` to set the proxy env vars, but that
-script does not exist in this branch/worktree (checked — not present
-anywhere in the repo). Prerequisite setup below sets the env vars directly
-instead of depending on it. Worth creating that script for real later, but
-it's not blocking this QA pass.
+**Resolved:** the README used to reference a `scripts/use-mitm-subscription.ps1`
+that didn't exist anywhere in the repo. Fixed by replacing that reference
+with the actual env var commands directly in the README's Mode D section
+and the new "Quick start" section at the top — same commands the
+Prerequisite setup below uses.
 
 ### One-time setup per machine you QA from
 

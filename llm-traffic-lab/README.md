@@ -5,6 +5,69 @@ actually looks like on the wire. It runs three capture modes **in parallel** so 
 single prompt is recorded three ways at once — letting you compare fidelity vs.
 multi-vendor structure vs. ease of use.
 
+## Quick start — mitm live ingest (Postgres)
+
+The fastest path if what you want is captured Claude Code traffic landing
+live in Postgres (`sessions` + `raw_data`, no manual load step). This is
+`Mode D` below, condensed into one copy-paste block. Full design:
+`attribution/docs/specs/08-mitm-live-ingest.md`.
+
+**Prerequisites**
+
+| Need | Version / notes |
+|---|---|
+| Docker Desktop, or Docker Engine + Compose plugin | Compose v2 — check with `docker compose version` |
+| ~500 MB free disk | Postgres data volume + capture files |
+| `claude` CLI | logged in with a Pro/Max subscription (not API-key mode) |
+| Python 3.10+ | **optional** — only needed to run `mitmproxy/tests/` |
+
+Only two ports are used, both bound to `127.0.0.1` (nothing exposed
+publicly): `5432` (Postgres), `8080` (mitm proxy).
+
+**1. Bring the stack up** — Postgres first, it owns the shared Docker
+network the mitm container depends on:
+
+```powershell
+git clone <this-repo-url>
+cd llm-traffic-lab
+docker compose -f attribution/docker-compose.yml up -d
+docker compose -f docker-compose.subscription.yml up -d --build
+```
+
+Verify both are healthy before continuing:
+
+```powershell
+docker compose -f attribution/docker-compose.yml ps      # expect finops-postgres: healthy
+docker compose -f docker-compose.subscription.yml ps     # expect mitm-subscription-1: running
+```
+
+**2. Point Claude Code at the proxy** (keeps subscription billing, not
+API-key billing):
+
+```powershell
+$env:HTTPS_PROXY = "http://localhost:8080"
+$env:HTTP_PROXY  = "http://localhost:8080"
+$env:NO_PROXY    = "localhost,127.0.0.1"
+$env:NODE_EXTRA_CA_CERTS = (Resolve-Path .\mitmproxy\certs\mitmproxy-ca-cert.pem).Path
+Remove-Item Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_AUTH_TOKEN -ErrorAction SilentlyContinue
+claude
+```
+
+**3. Confirm it landed in Postgres:**
+
+```powershell
+docker compose -f attribution/docker-compose.yml exec -T postgres `
+  psql -U finops -d finops -c "select session_id, turn_count, updated_at from sessions order by updated_at desc limit 5;"
+```
+
+Full manual QA checklist (multi-turn sessions, idempotency, outage
+fallback): `attribution/docs/plans/2026-07-10-mitm-live-ingest-qa-plan.md`.
+Deploying to a remote server instead of local Docker? Same two compose
+files, reached over an SSH tunnel — see "Deployment (remote server,
+SSH-only access)" further down.
+
+---
+
 ## Topology (fan-out — default)
 
 ```
@@ -134,14 +197,20 @@ just intercepts in the middle. This is the documented `HTTPS_PROXY` + `NODE_EXTR
 path (same mechanism as corporate TLS-inspection proxies).
 
 ```powershell
-# 1. start mitmproxy (first run writes the CA into ./mitmproxy/certs/)
-docker compose -f docker-compose.subscription.yml up -d
+# 1. Postgres first (owns the shared network the mitm container needs), then mitm
+#    (first run writes the CA cert into ./mitmproxy/certs/)
+docker compose -f attribution/docker-compose.yml up -d
+docker compose -f docker-compose.subscription.yml up -d --build
 
 # 2. in a separate terminal, route Claude Code through it (subscription preserved)
-. .\scripts\use-mitm-subscription.ps1
+$env:HTTPS_PROXY = "http://localhost:8080"
+$env:HTTP_PROXY  = "http://localhost:8080"
+$env:NO_PROXY    = "localhost,127.0.0.1"
+$env:NODE_EXTRA_CA_CERTS = (Resolve-Path .\mitmproxy\certs\mitmproxy-ca-cert.pem).Path
+Remove-Item Env:ANTHROPIC_BASE_URL, Env:ANTHROPIC_API_KEY, Env:ANTHROPIC_AUTH_TOKEN -ErrorAction SilentlyContinue
 claude
 
-# 3. inspect
+# 3. inspect — either the fallback file, or Postgres directly (see Quick start above)
 python tools/show.py mitm-subscription.jsonl
 ```
 
