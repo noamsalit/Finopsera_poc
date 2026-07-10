@@ -1,0 +1,20 @@
+# Mode D — subscription capture (mitmproxy forward proxy).
+# Run separately from the API-key fan-out:  docker compose -f docker-compose.subscription.yml up -d
+#
+# First run generates the CA at ./mitmproxy/certs/mitmproxy-ca-cert.pem — point
+# NODE_EXTRA_CA_CERTS at it (the use-mitm-subscription.ps1 script does this).
+services:
+  mitm-subscription:
+    image: mitmproxy/mitmproxy:latest
+    command: mitmdump -s /addon/addon.py --listen-host 0.0.0.0 --listen-port 8080
+    ports:
+      - "8080:8080"
+    environment:
+      - DATA_DIR=/data
+      - HOST_FILTER=api.anthropic.com
+      - REDACT_SECRETS=true
+    volumes:
+      - ./mitmproxy/addon.py:/addon/addon.py:ro
+      - ./mitmproxy/certs:/home/mitmproxy/.mitmproxy
+      - ./data:/data
+    restart: unless-stopped
