@@ -113,13 +113,21 @@ from `image: mitmproxy/mitmproxy:latest` to `build: ./mitmproxy`.
 
 `postgres` (`attribution/docker-compose.yml`) and `mitm-subscription`
 (`docker-compose.subscription.yml`) are two separate Compose projects in
-different directories — no shared Docker network today. Simplest fix without
-restructuring either compose file: the addon connects to
-`host.docker.internal:5432` (Postgres already publishes 5432 to the host).
-Add `extra_hosts: ["host.docker.internal:host-gateway"]` to the
-`mitm-subscription` service so this also resolves on Linux Docker, not just
-Docker Desktop. DSN pieces (host/port/user/password/dbname) passed as env
-vars on the service, matching `load.py`'s `FINOPS_DSN` convention.
+different directories — no shared Docker network by default. **Revised
+after whole-branch review** (the original design here connected via
+`host.docker.internal:5432` with `extra_hosts: host-gateway`; that broke
+once Postgres's published port was bound to `127.0.0.1` only for deployment
+security — `host.docker.internal` resolving to a loopback-only port only
+works via Docker Desktop's host-proxying, not on plain Linux Docker Engine,
+which is exactly the deployment target). The two services now share an
+explicit Docker network (`finops-net`, created by `attribution/docker-compose.yml`
+and referenced as `external: true` by `docker-compose.subscription.yml`), so
+the addon connects to Postgres by **service name** (`postgres:5432`) via
+Docker's built-in DNS — identical behavior on Docker Desktop and plain Linux
+Docker Engine, no bridge-gateway involved. `127.0.0.1:5432`/`127.0.0.1:8080`
+stay published for the human SSH-tunnel path only. DSN pieces
+(host/port/user/password/dbname/`connect_timeout=3`) passed as env vars on
+the service, matching `load.py`'s `FINOPS_DSN` convention.
 
 ## Error handling & known limitations
 
@@ -136,13 +144,22 @@ vars on the service, matching `load.py`'s `FINOPS_DSN` convention.
   single asyncio loop, so a synchronous DB insert briefly blocks other
   in-flight requests for its duration. Today's synchronous file write has
   the same property. Acceptable at single-developer traffic levels; revisit
-  only if this ever serves multiple concurrent users.
+  only if this ever serves multiple concurrent users. **Revised after
+  whole-branch review:** the connection DSN now carries `connect_timeout=3`,
+  so a DB host that drops packets (rather than fast-refusing) caps the
+  block at ~3s per attempt (up to two attempts via the reconnect-once path)
+  instead of the OS's much longer default TCP connect timeout.
 
 ## Testing
 
-- `mitmproxy/tests/test_db.py` — unit tests for `ensure_session_and_touch`,
-  `insert_raw`, `bump_turn_count` against a mocked cursor, mirroring the
-  existing pattern in `loader/tests/test_load.py`.
+- `mitmproxy/tests/test_db.py` — integration tests for
+  `ensure_session_and_touch`, `insert_raw`, `bump_turn_count`,
+  `record_meta`, and `is_message_call` against the real `attribution`
+  Postgres container (skip-if-unreachable), mirroring the existing pattern
+  in `loader/tests/test_load.py`. **Revised after implementation:** real
+  integration tests were used instead of a mocked cursor (a stronger
+  guarantee, not a deviation worth reverting) — this line originally said
+  "mocked cursor," which was inaccurate.
 - Manual smoke test — run `mitmdump -s addon.py` locally, drive one real
   Claude Code turn through it, confirm a `sessions` row and a `raw_data` row
   appear; stop Postgres mid-session and confirm the fallback JSONL line
