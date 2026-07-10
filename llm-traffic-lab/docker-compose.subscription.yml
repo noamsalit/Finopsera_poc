@@ -8,7 +8,7 @@ services:
     build: ./mitmproxy
     command: mitmdump -s /addon/addon.py --listen-host 0.0.0.0 --listen-port 8080
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - DATA_DIR=/data
       - HOST_FILTER=api.anthropic.com
