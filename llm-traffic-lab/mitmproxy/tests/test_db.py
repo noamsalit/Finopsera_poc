@@ -7,6 +7,7 @@ from tests.fixtures import SESSION, NON_MESSAGE, FIRST_TURN, SECOND_TURN
 
 def _cleanup(dsn):
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("delete from logs where session_id=%s", (SESSION,))
         cur.execute("delete from raw_data where session_id=%s", (SESSION,))
         cur.execute("delete from sessions where session_id=%s", (SESSION,))
         conn.commit()
@@ -87,3 +88,36 @@ def test_ingest_is_idempotent_on_duplicate_dedupe_key(dsn):
         assert cur.fetchone()[0] == 2
         cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2
+
+
+def test_ingest_writes_an_info_log_row_on_success(dsn):
+    db.ingest(FIRST_TURN, dsn)
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "select level, source, event, session_id, raw_id, context "
+            "from logs where session_id=%s",
+            (SESSION,),
+        )
+        rows = cur.fetchall()
+        assert len(rows) == 1
+        level, source, event, session_id, raw_id, context = rows[0]
+        assert level == "INFO"
+        assert source == "db.ingest"
+        assert event == "ingest_ok"
+        assert session_id == SESSION
+        assert raw_id is not None
+        assert context["dedupe_key"] == "req_TEST_FIRST"
+        assert context["inserted"] is True
+
+
+def test_log_event_never_raises_on_a_bad_connection():
+    # get_connection() reuses any already-cached connection regardless of the
+    # dsn argument, so force a fresh connection attempt against the bad DSN
+    # by clearing the cache first -- otherwise this would silently reuse a
+    # working connection from an earlier test and never exercise the failure
+    # path at all.
+    db._reset_connection()
+    # An unreachable DSN must not propagate -- log_event degrades to stdout.
+    db.log_event("ERROR", "test", "unreachable_db_test", "should not raise",
+                 dsn="host=127.0.0.1 port=1 dbname=finops user=finops password=finops connect_timeout=1")
+    db._reset_connection()  # leave a clean slate for any test that runs after this one

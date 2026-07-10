@@ -1,11 +1,12 @@
 """DB writer for the mitm capture addon. Standalone — no dependency on
 attribution/loader (see attribution/docs/specs/08-mitm-live-ingest.md).
-Writes only to sessions + raw_data; token_counters/turn_classification are
-out of scope."""
+Writes only to sessions + raw_data (+ logs for troubleshooting);
+token_counters/turn_classification are out of scope."""
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional
@@ -128,12 +129,39 @@ def bump_turn_count(cur, session_id: Optional[str]) -> None:
     )
 
 
+def log_event(level: str, source: str, event: str, message: str = "",
+              session_id: Optional[str] = None, raw_id: Optional[int] = None,
+              context: Optional[dict] = None, dsn: str = DEFAULT_DSN) -> None:
+    """Best-effort write to the `logs` table. Never raises — a logging
+    failure (e.g. the DB is down, which is exactly when we most want a log)
+    falls back to stdout via the stdlib `logging` module instead, so
+    troubleshooting never loses the event entirely, and this can never crash
+    the real capture path that calls it."""
+    try:
+        conn = get_connection(dsn)
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                insert into logs (level, source, event, session_id, raw_id, message, context)
+                values (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (level, source, event, session_id, raw_id, message,
+                 Jsonb(context) if context is not None else None),
+            )
+        conn.commit()
+    except Exception as exc:
+        logging.warning("db.log_event: could not write to logs table (%s): "
+                         "%s/%s/%s %s", exc, level, source, event, message)
+
+
 def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
     """Insert one captured record into sessions + raw_data.
 
     Raises on failure — including after one reconnect attempt on a dead
     connection. Caller (addon.py) is responsible for the JSONL fallback;
-    this function never swallows an error."""
+    this function never swallows an error. Every outcome (success, reconnect,
+    final failure) is best-effort logged to the `logs` table via log_event()
+    for troubleshooting."""
     meta = record_meta(rec)
     last_exc: Optional[Exception] = None
     for attempt in (1, 2):
@@ -146,12 +174,33 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
                 if inserted and is_message_call(meta["path"], meta["status"]):
                     bump_turn_count(cur, meta["session_id"])
             conn.commit()
+            log_event(
+                "INFO", "db.ingest", "ingest_ok",
+                f"attempt {attempt}", session_id=meta["session_id"], raw_id=raw_id,
+                context={"path": meta["path"], "dedupe_key": meta["dedupe_key"],
+                         "inserted": inserted, "attempt": attempt},
+            )
             return
         except psycopg.OperationalError as exc:
             last_exc = exc
             _reset_connection()
+            log_event(
+                "WARNING", "db.ingest", "reconnect", str(exc),
+                session_id=meta["session_id"],
+                context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": attempt},
+            )
             continue
-        except Exception:
+        except Exception as exc:
             conn.rollback()
+            log_event(
+                "ERROR", "db.ingest", "ingest_failed", str(exc),
+                session_id=meta["session_id"],
+                context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": attempt},
+            )
             raise
+    log_event(
+        "ERROR", "db.ingest", "ingest_failed", str(last_exc),
+        session_id=meta["session_id"],
+        context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": "exhausted"},
+    )
     raise last_exc
