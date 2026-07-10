@@ -5,7 +5,7 @@
 # NODE_EXTRA_CA_CERTS at it (the use-mitm-subscription.ps1 script does this).
 services:
   mitm-subscription:
-    image: mitmproxy/mitmproxy:latest
+    build: ./mitmproxy
     command: mitmdump -s /addon/addon.py --listen-host 0.0.0.0 --listen-port 8080
     ports:
       - "8080:8080"
@@ -13,8 +13,12 @@ services:
       - DATA_DIR=/data
       - HOST_FILTER=api.anthropic.com
       - REDACT_SECRETS=true
+      - FINOPS_DSN=host=host.docker.internal port=5432 dbname=finops user=finops password=finops
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./mitmproxy/addon.py:/addon/addon.py:ro
+      - ./mitmproxy/db.py:/addon/db.py:ro
       - ./mitmproxy/certs:/home/mitmproxy/.mitmproxy
       - ./data:/data
     restart: unless-stopped
