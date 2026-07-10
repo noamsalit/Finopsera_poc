@@ -1,3 +1,5 @@
+import json
+
 import psycopg
 import pytest
 
@@ -110,6 +112,20 @@ def test_ingest_writes_an_info_log_row_on_success(dsn):
         assert context["inserted"] is True
 
 
+def test_log_event_writes_to_the_rotating_log_file():
+    db.log_event("INFO", "test", "file_logger_test_event", "hello file",
+                 session_id=SESSION, context={"marker": "file_logger_test_event"})
+    lines = db.LOG_FILE_PATH.read_text(encoding="utf-8").splitlines()
+    matches = [json.loads(line) for line in lines if "file_logger_test_event" in line]
+    assert len(matches) >= 1
+    entry = matches[-1]
+    assert entry["level"] == "INFO"
+    assert entry["source"] == "test"
+    assert entry["event"] == "file_logger_test_event"
+    assert entry["session_id"] == SESSION
+    assert entry["context"]["marker"] == "file_logger_test_event"
+
+
 def test_log_event_never_raises_on_a_bad_connection():
     # get_connection() reuses any already-cached connection regardless of the
     # dsn argument, so force a fresh connection attempt against the bad DSN
@@ -119,5 +135,37 @@ def test_log_event_never_raises_on_a_bad_connection():
     db._reset_connection()
     # An unreachable DSN must not propagate -- log_event degrades to stdout.
     db.log_event("ERROR", "test", "unreachable_db_test", "should not raise",
+                 context={"marker": "unreachable_db_test"},
                  dsn="host=127.0.0.1 port=1 dbname=finops user=finops password=finops connect_timeout=1")
     db._reset_connection()  # leave a clean slate for any test that runs after this one
+
+    # The file write must never depend on the DB -- this is the fix for the
+    # "logs table is blind during a full DB outage" QA finding: even though
+    # the insert above failed, the event must still land in the local file.
+    lines = db.LOG_FILE_PATH.read_text(encoding="utf-8").splitlines()
+    matches = [json.loads(line) for line in lines if "unreachable_db_test" in line]
+    assert len(matches) >= 1
+
+
+def test_ingest_logs_to_file_even_when_no_connection_can_ever_be_established():
+    # Reproduces the real outage: no cached connection exists at all (unlike
+    # the test above, which only proves log_event() itself is safe). Here
+    # get_connection() must fail on the *first* line inside ingest()'s retry
+    # loop, before any cursor work -- this caught a real bug where that call
+    # sat outside the loop's try/except and skipped every log_event() call,
+    # including the final catch-all, leaving zero trace anywhere.
+    db._reset_connection()
+    bad_dsn = "host=127.0.0.1 port=1 dbname=finops user=finops password=finops connect_timeout=1"
+    with pytest.raises(psycopg.OperationalError):
+        db.ingest(FIRST_TURN, bad_dsn)
+    db._reset_connection()
+
+    lines = db.LOG_FILE_PATH.read_text(encoding="utf-8").splitlines()
+    matches = [
+        json.loads(line) for line in lines
+        if SESSION in line and '"db.ingest"' in line
+        and ('"reconnect"' in line or '"ingest_failed"' in line)
+    ]
+    assert len(matches) >= 1
+    assert matches[-1]["level"] == "ERROR"
+    assert matches[-1]["event"] == "ingest_failed"

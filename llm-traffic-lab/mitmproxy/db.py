@@ -9,6 +9,8 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Optional
 
 import psycopg
@@ -19,7 +21,32 @@ DEFAULT_DSN = os.environ.get(
     "host=localhost port=5432 dbname=finops user=finops password=finops connect_timeout=3",
 )
 
+# Local rotating log file — written unconditionally, independent of Postgres,
+# so ingest activity stays visible even during a full DB outage (when the
+# `logs` table itself can't be written to).
+LOG_FILE_PATH = Path(os.environ.get("DATA_DIR", "data")) / "mitm-ingest.log"
+LOG_FILE_MAX_BYTES = 50 * 1024 * 1024
+LOG_FILE_BACKUP_COUNT = 5
+
 _conn: Optional["psycopg.Connection"] = None
+_file_logger: Optional[logging.Logger] = None
+
+
+def _get_file_logger() -> logging.Logger:
+    global _file_logger
+    if _file_logger is None:
+        LOG_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        logger = logging.getLogger("db.ingest.file")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = RotatingFileHandler(
+            LOG_FILE_PATH, maxBytes=LOG_FILE_MAX_BYTES,
+            backupCount=LOG_FILE_BACKUP_COUNT, encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+        _file_logger = logger
+    return _file_logger
 
 
 def get_connection(dsn: str = DEFAULT_DSN) -> "psycopg.Connection":
@@ -132,11 +159,22 @@ def bump_turn_count(cur, session_id: Optional[str]) -> None:
 def log_event(level: str, source: str, event: str, message: str = "",
               session_id: Optional[str] = None, raw_id: Optional[int] = None,
               context: Optional[dict] = None, dsn: str = DEFAULT_DSN) -> None:
-    """Best-effort write to the `logs` table. Never raises — a logging
-    failure (e.g. the DB is down, which is exactly when we most want a log)
-    falls back to stdout via the stdlib `logging` module instead, so
-    troubleshooting never loses the event entirely, and this can never crash
-    the real capture path that calls it."""
+    """Writes every event to a local rotating log file unconditionally, then
+    best-effort writes the same event to the `logs` table. The file write
+    never depends on Postgres, so ingest activity stays visible even during a
+    full DB outage — exactly when the `logs` table itself goes blind. Never
+    raises, on either path, so this can never crash the real capture path
+    that calls it."""
+    try:
+        _get_file_logger().info(json.dumps({
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "level": level, "source": source, "event": event,
+            "session_id": session_id, "raw_id": raw_id,
+            "message": message, "context": context,
+        }, default=str))
+    except Exception as exc:
+        logging.warning("db.log_event: could not write local log file (%s)", exc)
+
     try:
         conn = get_connection(dsn)
         with conn.cursor() as cur:
@@ -165,8 +203,9 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
     meta = record_meta(rec)
     last_exc: Optional[Exception] = None
     for attempt in (1, 2):
-        conn = get_connection(dsn)
+        conn = None
         try:
+            conn = get_connection(dsn)
             with conn.cursor() as cur:
                 ensure_session_and_touch(
                     cur, meta["session_id"], meta["account_user"], meta["captured_at"])
@@ -179,6 +218,7 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
                 f"attempt {attempt}", session_id=meta["session_id"], raw_id=raw_id,
                 context={"path": meta["path"], "dedupe_key": meta["dedupe_key"],
                          "inserted": inserted, "attempt": attempt},
+                dsn=dsn,
             )
             return
         except psycopg.OperationalError as exc:
@@ -188,19 +228,23 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
                 "WARNING", "db.ingest", "reconnect", str(exc),
                 session_id=meta["session_id"],
                 context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": attempt},
+                dsn=dsn,
             )
             continue
         except Exception as exc:
-            conn.rollback()
+            if conn is not None:
+                conn.rollback()
             log_event(
                 "ERROR", "db.ingest", "ingest_failed", str(exc),
                 session_id=meta["session_id"],
                 context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": attempt},
+                dsn=dsn,
             )
             raise
     log_event(
         "ERROR", "db.ingest", "ingest_failed", str(last_exc),
         session_id=meta["session_id"],
         context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": "exhausted"},
+        dsn=dsn,
     )
     raise last_exc

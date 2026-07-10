@@ -85,6 +85,26 @@ Standalone module, no dependency on `attribution/loader`.
   `finalize()` ordinal) is explicitly out of scope here — that stays with
   `token_counters`, not built in this step.
 
+### Operational logging (`db.py::log_event`, `attribution/sql/002_logs.sql`)
+
+Added after the initial build, per manual QA. `ingest()` calls `log_event()`
+at every outcome (success, reconnect, failure) with a `level`/`source`/
+`event`/`context` shape, best-effort written to a new `logs` table (no FKs
+to `sessions`/`raw_data` — a logging write must never fail because the row
+it references doesn't exist).
+
+**Revised after manual QA (2026-07-10):** the first version only wrote to
+`logs` in Postgres, which meant a *total* DB outage — the scenario most
+worth logging — left zero rows behind, since `log_event()` needed the same
+connection it would have been reporting a failure on. Fixed by writing
+every event unconditionally to a local rotating log file
+(`$DATA_DIR/mitm-ingest.log`, JSON-per-line, 50 MB × 5 files via
+`logging.handlers.RotatingFileHandler`) **before** attempting the
+Postgres write — the file write never depends on the DB, so ingest
+activity (including the DB being the problem) stays visible either way.
+The `logs` table remains the primary, queryable record when Postgres is
+up; the file is the fallback of record when it isn't.
+
 ### `llm-traffic-lab/mitmproxy/addon.py` (modified)
 
 `response()` gains, after building `rec` as it does today:
