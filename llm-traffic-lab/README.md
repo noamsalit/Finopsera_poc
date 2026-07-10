@@ -208,14 +208,33 @@ For running capture on a shared VM (AWS/GCP, whatever) instead of locally:
      `finops`/`finops`/`finops` credentials as local dev.
    - Claude Code → `HTTPS_PROXY=http://localhost:8080` (same mechanism as
      `scripts/use-mitm-subscription.ps1`, just pointed at the tunnel instead
-     of a local container).
-4. **Updating:** `git pull` on the VM, then re-run the two `docker compose up
+     of a local container) — **plus the CA cert step below**, which is still
+     required even over the tunnel.
+4. **Trust the proxy's CA cert (one-time per client machine).** mitmproxy
+   generates its own self-signed CA the first time the container starts,
+   written to `mitmproxy/certs/mitmproxy-ca-cert.pem` **on the VM**. The SSH
+   tunnel forwards traffic but does not establish TLS trust, so each
+   developer needs a local copy of that specific cert:
+   ```bash
+   scp user@your-vm-host:~/llm-traffic-lab/mitmproxy/certs/mitmproxy-ca-cert.pem .
+   ```
+   Then, alongside `HTTPS_PROXY` above:
+   ```powershell
+   $env:NODE_EXTRA_CA_CERTS = (Resolve-Path .\mitmproxy-ca-cert.pem).Path
+   ```
+   Without this, every intercepted HTTPS request fails with a certificate
+   error — this is not optional. The cert is safe to copy around (it's a
+   locally-generated CA, not a secret credential), but treat it as
+   VM-specific: if the container's volume is ever wiped, it regenerates a
+   *new* CA and every client needs the updated file.
+5. **Updating:** `git pull` on the VM, then re-run the two `docker compose up
    -d` commands above (`--build` on the subscription one if `mitmproxy/`
    changed).
 
-This intentionally avoids any public listener, TLS cert, or proxy-auth setup
-— SSH is the only trust boundary, and it's one you already have from
-provisioning the box.
+This avoids any public listener or proxy-auth setup beyond SSH, which is the
+only network trust boundary. TLS trust for the mitm proxy's own interception
+(step 4) is a separate, still-required concern — SSH gets you to the proxy,
+the CA cert is what lets your client accept its intercepted connections.
 
 ## Layout
 
