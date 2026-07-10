@@ -19,7 +19,9 @@ import os
 import time
 from pathlib import Path
 
-from mitmproxy import http
+from mitmproxy import ctx, http
+
+import db
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -74,6 +76,11 @@ def _parse_sse(text: str) -> list:
     return events
 
 
+def _write_jsonl(rec: dict) -> None:
+    with LOG_FILE.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+
+
 def response(flow: http.HTTPFlow) -> None:
     if HOST_FILTER and HOST_FILTER not in flow.request.pretty_host:
         return
@@ -106,5 +113,8 @@ def response(flow: http.HTTPFlow) -> None:
     else:
         rec["response"]["body"] = _decode(flow.response.content or b"")
 
-    with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    try:
+        db.ingest(rec)
+    except Exception as exc:
+        _write_jsonl(rec)
+        ctx.log.warn(f"mitm-subscription: DB insert failed ({exc}); wrote fallback to {LOG_FILE}")
