@@ -165,55 +165,23 @@ automated test live** rather than reproducing a duplicate by hand):
 cd mitmproxy
 ./.venv/Scripts/python.exe -m pytest tests/test_db.py -v
 ```
-Expect all 8 tests passing against the live container.
+Expect all 10 tests passing against the live container.
 
 ---
 
-## Scenario 5 — DB-down fallback
-
-**Goal:** confirm capture never blocks the CLI when Postgres is
-unreachable, and it falls back to JSONL.
-
-```powershell
-docker compose -f attribution/docker-compose.yml stop postgres
-claude -p "Reply with exactly the word: gamma"
-```
-Expect: the CLI still returns a normal response (not blocked/erroring),
-within a few seconds — `connect_timeout=3` caps the stall.
-
-**Verify fallback file:**
-```powershell
-Get-Content data\mitm-subscription.jsonl -Tail 1
-```
-Expect the `gamma` prompt's record present as the last line.
-
-**Bring Postgres back and verify logging captured the failure:**
-```powershell
-docker compose -f attribution/docker-compose.yml start postgres
-```
-Wait ~10s for healthcheck, then:
-```sql
-select ts, level, source, event, message
-from logs
-where event in ('reconnect', 'ingest_failed')
-order by ts desc
-limit 10;
-```
-Expect at least one `ingest_failed` (or `reconnect`) row with a timestamp
-matching when Postgres was stopped.
-
-**Confirm capture resumes normally:**
-```powershell
-claude -p "Reply with exactly the word: delta"
-```
-```sql
-select session_id, turn_count from sessions order by updated_at desc limit 1;
-```
-Expect a normal new row/turn — no lingering broken state from the outage.
+**DB-down / fallback behavior is intentionally not covered here.** Verifying
+it means stopping the Postgres container mid-session, which requires shell
+access to the host — fine locally, not available to whoever (or whatever)
+runs this plan against a remote deployment. Check that one manually when
+you QA the cloud deployment: stop Postgres, send a prompt, confirm the CLI
+still responds and `data/mitm-subscription.jsonl` gets the record, then
+bring Postgres back and confirm `data/mitm-ingest.log` on the host has a
+`reconnect`/`ingest_failed` trail for the outage window (the `logs` table
+itself won't — that's expected, see `08-mitm-live-ingest.md`).
 
 ---
 
-## Scenario 6 — logs table usefulness (eyeball check)
+## Scenario 5 — logs table usefulness (eyeball check)
 
 **Goal:** with everything above generating traffic, actually read the log
 output and judge whether it's enough to debug a real problem later.
@@ -238,7 +206,7 @@ follow-up tweaks (if any), not a checkbox.
 
 ---
 
-## Scenario 7 — cert/proxy sanity (implicit)
+## Scenario 6 — cert/proxy sanity (implicit)
 
 If Scenarios 1-3 worked at all (the CLI returned real answers, not a TLS
 error), the CA cert trust and proxy routing are already confirmed — no
@@ -257,9 +225,13 @@ select count(*) from logs;
 ```
 
 Sanity totals to compare against what you expect from the scenarios you
-ran (roughly: 2 + 1 + 1 + 1 = 5 sessions from Scenarios 1/2/5, ~7 `raw_data`
-rows, and a `logs` row per ingest attempt plus the failure-path rows from
-Scenario 5).
+ran: 3 new `sessions` rows (2 from Scenario 1, 1 from Scenario 2).
+`raw_data`/`logs` will be noticeably higher than "one row per prompt sent" —
+each headless `claude -p` invocation makes ~12 calls to `api.anthropic.com`
+(bootstrap, feature flags, MCP-registry lookups, telemetry, ...) and only
+one of them is the actual `/v1/messages` turn; all of them get captured and
+logged. Not a bug, just don't use `count(*)` as a stand-in for "how many
+prompts were sent" — check `turn_count` in `sessions` for that instead.
 
 Once local QA passes, the same scenarios re-run unchanged against a cloud
 deployment — only the Prerequisites table's remote column changes.
