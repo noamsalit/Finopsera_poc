@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: finops
       POSTGRES_PASSWORD: finops
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - finops-pgdata:/var/lib/postgresql/data
       - ./sql:/docker-entrypoint-initdb.d:ro
@@ -16,6 +16,12 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - finops-net
 
 volumes:
   finops-pgdata:
+
+networks:
+  finops-net:
+    name: finops-net

@@ -1,0 +1,11 @@
+.env
+data/*.jsonl
+data/*.json
+data/*.log
+data/*.log.*
+mitmproxy/data/
+__pycache__/
+*.pyc
+.venv/
+mitmproxy/certs/*
+!mitmproxy/certs/.gitkeep

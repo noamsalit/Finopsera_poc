@@ -1,0 +1,28 @@
+# Mode D — subscription capture (mitmproxy forward proxy).
+# Run separately from the API-key fan-out:  docker compose -f docker-compose.subscription.yml up -d
+#
+# First run generates the CA at ./mitmproxy/certs/mitmproxy-ca-cert.pem — point
+# NODE_EXTRA_CA_CERTS at it (the use-mitm-subscription.ps1 script does this).
+services:
+  mitm-subscription:
+    build: ./mitmproxy
+    command: mitmdump -s /addon/addon.py --listen-host 0.0.0.0 --listen-port 8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - DATA_DIR=/data
+      - HOST_FILTER=api.anthropic.com
+      - REDACT_SECRETS=true
+      - FINOPS_DSN=host=postgres port=5432 dbname=finops user=finops password=finops connect_timeout=3
+    networks:
+      - finops-net
+    volumes:
+      - ./mitmproxy/addon.py:/addon/addon.py:ro
+      - ./mitmproxy/db.py:/addon/db.py:ro
+      - ./mitmproxy/certs:/home/mitmproxy/.mitmproxy
+      - ./data:/data
+    restart: unless-stopped
+
+networks:
+  finops-net:
+    external: true
