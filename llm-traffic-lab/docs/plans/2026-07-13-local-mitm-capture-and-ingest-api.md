@@ -4,7 +4,7 @@
 
 **Goal:** Capture Claude Code CLI *and* Claude Desktop (Chat/Cowork/Code pane) traffic locally on this machine via `mitmproxy --mode local`, ship it to a new small ingest API instead of writing to Postgres directly, and validate the whole pipeline end-to-end today.
 
-**Architecture:** `mitmproxy --mode local:<claude processes>` runs **natively** on this machine (not Docker — OS-level packet hooks like WinDivert can't run inside a container) and calls a new `ingest_client` module that POSTs each captured record, asynchronously, to a new ingest API. The ingest API is the only thing holding a Postgres write credential; it validates, rate-limits, and writes via its own copy of the DB logic. Reads stay on the existing `finops` role, now made genuinely read-only at the database level.
+**Architecture:** `mitmproxy --mode local:<claude processes>` runs **natively** on this machine (not Docker — OS-level packet hooks like WinDivert can't run inside a container) and calls a new `ingest_client` module that POSTs each captured record, asynchronously, to a new ingest API. The ingest API is the only thing holding a Postgres write credential; it validates, rate-limits, and writes via its own copy of the DB logic. Reads go through a new, genuinely read-only `finops_readonly` role at the database level (see Task 1's Context note for why the existing `finops` role couldn't be reused for this).
 
 **Tech Stack:** Python stdlib only for the new services (`http.server` + `ssl` for the API, `urllib`/`asyncio` for the client) — no new dependencies beyond what's already in this repo (`psycopg`, `mitmproxy`, `pytest`).
 
@@ -14,21 +14,24 @@
 - Two separate, unrelated certs get distributed: the mitm CA (for local traffic interception) and the ingest API's own self-signed cert (for securing the upload path) — never conflate them in code or docs.
 - The shared ingest token lives only in local, gitignored config — never hardcoded in committed source.
 - Client never holds a Postgres credential of any kind. Only the ingest API (server-side config) and the human admin do.
-- `finops_admin` password used below (`finops_admin_dev`) is a dev-only value, consistent with the existing `finops`/`finops` convention — not meant to survive a real remote deployment.
+- `finops_admin`/`finops_readonly` passwords used below (`finops_admin_dev`/`finops_readonly_dev`) are dev-only values, consistent with the existing `finops`/`finops` convention — not meant to survive a real remote deployment.
 - Today's scope is local validation only: the ingest API and Postgres both run via Docker Compose *on this machine*, with `localhost` standing in for a future real VM's public IP. Actually deploying to a real cloud VM is explicitly out of scope for this plan.
 
 ---
 
-### Task 1: Postgres role split — `finops` read-only, `finops_admin` for writes
+### Task 1: Postgres role split — `finops_readonly` for reads, `finops_admin` for writes
 
 **Files:**
 - Create: `attribution/sql/003_finops_readonly_and_admin_role.sql`
 - Test: `attribution/tests/test_finops_readonly.py`
 
 **Interfaces:**
-- Produces: a `finops_admin` role (login, password `finops_admin_dev`, full privileges, owns all existing tables) and a `finops` role stripped of write access (`SELECT` only, no longer a superuser, no longer owns anything). Later tasks' `INGEST_DSN` connects as `finops_admin`; the admin/read path keeps using `finops`.
+- Produces: a `finops_admin` role (login, password `finops_admin_dev`, superuser, owns all existing tables/sequences and the database itself) and a brand-new `finops_readonly` role (login, password `finops_readonly_dev`, `SELECT`-only, owns nothing). Later tasks' `INGEST_DSN` connects as `finops_admin`; the admin/read path uses `finops_readonly`. The original `finops` role is left untouched but retired — nothing in the new architecture is configured to use it going forward.
 
-**Context:** The `postgres:17` image's `POSTGRES_USER` (`finops`) is created as a cluster **superuser** and, having created the schema, **owns** every table. Both bypass `GRANT`/`REVOKE` entirely — plain `REVOKE INSERT` on a superuser-owned table is a no-op. Ownership has to move to a new role, and the superuser bit has to come off, or "read-only" doesn't actually hold.
+**Context — read this before writing the SQL:** The `postgres:17` image's `POSTGRES_USER` (`finops`) isn't just "a superuser that happens to own tables" — it's the cluster's actual **initdb bootstrap superuser** (`pg_roles.oid = 10`). This matters because Postgres imposes two *unconditional, non-negotiable* restrictions on that specific role that don't apply to ordinary superusers:
+  - `reassign owned by finops` fails with `cannot reassign ownership of objects owned by role finops because they are required by the database system` — the bootstrap role owns cluster-level system objects a blanket REASSIGN can't touch, so it always errors even though the app tables themselves would reassign fine individually.
+  - `alter role finops with nosuperuser` fails with `permission denied to alter role. DETAIL: The bootstrap superuser must have the SUPERUSER attribute.` — there is no SQL-level way to strip this, ever, for this specific role.
+  This was discovered empirically (not theoretically) by running the originally-planned "strip finops down to read-only in place" migration against this project's actual `finops-postgres` container — it failed exactly as described above, leaving 3/4 tests passing and the one that mattered (`finops` still able to write) failing. **Do not attempt `reassign owned by finops` or `alter role finops with nosuperuser` — both are guaranteed to fail on this cluster.** The fix below works *with* this restriction instead of fighting it: reassign each app table/sequence individually (which Postgres allows), and create a fresh role — `finops_readonly` — for read-only access rather than trying to repurpose `finops` itself. `finops` keeps existing (its bootstrap role can't be deleted either) but simply becomes an unused, retired credential.
 
 - [ ] **Step 1: Write the migration**
 
@@ -36,9 +39,23 @@
 -- attribution/sql/003_finops_readonly_and_admin_role.sql
 -- Splits Postgres access: `finops_admin` becomes the only role that can
 -- write (used by the ingest API's server-side config, and directly by
--- the lab admin); `finops` becomes genuinely read-only, safe to give to
--- anyone with SSH access to a future deployment host.
--- See docs/specs/local-mitm-capture-and-ingest-api.md.
+-- the lab admin); `finops_readonly` becomes genuinely read-only, safe to
+-- give to anyone with SSH access to a future deployment host.
+--
+-- NOTE: this migration does NOT touch `finops` itself. `finops` is this
+-- cluster's POSTGRES_USER, which the postgres:17 image makes the actual
+-- initdb *bootstrap superuser* (pg_roles.oid = 10) -- not just "a
+-- superuser that happens to own tables". Postgres unconditionally
+-- refuses to strip the bootstrap superuser's SUPERUSER attribute and
+-- refuses a blanket `reassign owned by finops` (it owns objects
+-- "required by the database system"). Both are hard restrictions with
+-- no SQL-level workaround -- confirmed by running exactly those two
+-- statements against this project's live cluster. So instead of
+-- demoting `finops`, this migration retires it as a live credential
+-- (nothing in the new architecture is configured to use it going
+-- forward) and introduces a brand-new role, `finops_readonly`, for
+-- genuinely enforced read-only access. See
+-- docs/specs/local-mitm-capture-and-ingest-api.md.
 
 -- 1. Create the admin role if it doesn't already exist.
 do $$
@@ -49,33 +66,48 @@ begin
 end
 $$;
 
--- 2. Move ownership of everything finops currently owns to finops_admin.
---    Table OWNERSHIP grants implicit full access regardless of GRANT/
---    REVOKE, so finops must stop owning these tables for read-only to
---    actually mean anything.
-reassign owned by finops to finops_admin;
+-- 2. Move ownership of each existing app table (and its sequence) to
+--    finops_admin individually. A blanket `reassign owned by finops`
+--    fails here (see note above) because finops also owns cluster
+--    objects reassignment can't touch -- but ordinary user tables and
+--    sequences reassign individually without issue. Idempotent: a
+--    no-op if already owned by finops_admin.
+alter table public.sessions             owner to finops_admin;
+alter table public.raw_data             owner to finops_admin;
+alter table public.logs                 owner to finops_admin;
+alter table public.token_counters       owner to finops_admin;
+alter table public.turn_classification  owner to finops_admin;
 
--- 3. Also reassign ownership of the *database itself*. REASSIGN OWNED
---    (step 2) does not touch this. On Postgres 15+, the public schema is
---    owned by the pseudo-role pg_database_owner, which transparently
---    grants the privileges of whoever owns the database -- so without
---    this step, finops would still effectively own schema public (via
---    still owning the finops database) even after every other step
---    below, and could still CREATE freely or DROP SCHEMA public CASCADE.
---    Run while finops is still superuser (before step 4 strips it) so
---    the ALTER DATABASE is guaranteed to be permitted.
+alter sequence public.raw_data_id_seq             owner to finops_admin;
+alter sequence public.logs_id_seq                 owner to finops_admin;
+alter sequence public.token_counters_id_seq       owner to finops_admin;
+alter sequence public.turn_classification_id_seq  owner to finops_admin;
+
+-- 3. Also reassign ownership of the *database itself*. On Postgres 15+,
+--    schema public is owned by the pseudo-role pg_database_owner, which
+--    transparently grants the privileges of whoever owns the database --
+--    so without this step, whoever owns the `finops` database would
+--    still effectively own schema public (CREATE, DROP SCHEMA CASCADE)
+--    regardless of every table-level grant below. Idempotent: a no-op
+--    if already owned by finops_admin.
 alter database finops owner to finops_admin;
 
--- 4. Strip finops's superuser bit -- as the original POSTGRES_USER for
---    this cluster it was created as a superuser, which bypasses every
---    GRANT/REVOKE check. Without this, step 5 is unenforceable.
-alter role finops with nosuperuser;
+-- 4. Create a genuinely fresh, never-superuser read-only role. Not
+--    `finops` -- see the note at the top of this file for why that
+--    role can't be reused here.
+do $$
+begin
+  if not exists (select from pg_roles where rolname = 'finops_readonly') then
+    create role finops_readonly with login password 'finops_readonly_dev';
+  end if;
+end
+$$;
 
--- 5. Now that finops is a plain, non-owning role, grants actually apply:
---    read-only on every existing table, and on anything created later.
-grant select on all tables in schema public to finops;
+grant connect on database finops to finops_readonly;
+grant usage on schema public to finops_readonly;
+grant select on all tables in schema public to finops_readonly;
 alter default privileges for role finops_admin in schema public
-  grant select on tables to finops;
+  grant select on tables to finops_readonly;
 ```
 
 - [ ] **Step 2: Apply it to the running local Postgres**
@@ -93,28 +125,28 @@ Expected: no errors; last line prints `ALTER DEFAULT PRIVILEGES`.
 import psycopg
 import pytest
 
-FINOPS_DSN = "host=localhost port=5432 dbname=finops user=finops password=finops connect_timeout=3"
+READONLY_DSN = "host=localhost port=5432 dbname=finops user=finops_readonly password=finops_readonly_dev connect_timeout=3"
 ADMIN_DSN = "host=localhost port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3"
 
 
 @pytest.fixture()
 def both_reachable():
     try:
-        psycopg.connect(FINOPS_DSN).close()
+        psycopg.connect(READONLY_DSN).close()
         psycopg.connect(ADMIN_DSN).close()
     except Exception:
         pytest.skip("Postgres not reachable with both roles on localhost:5432 "
                      "(apply attribution/sql/003_finops_readonly_and_admin_role.sql first)")
 
 
-def test_finops_can_read(both_reachable):
-    with psycopg.connect(FINOPS_DSN) as conn, conn.cursor() as cur:
+def test_finops_readonly_can_read(both_reachable):
+    with psycopg.connect(READONLY_DSN) as conn, conn.cursor() as cur:
         cur.execute("select count(*) from sessions")
         assert cur.fetchone() is not None
 
 
-def test_finops_cannot_write(both_reachable):
-    with psycopg.connect(FINOPS_DSN) as conn, conn.cursor() as cur:
+def test_finops_readonly_cannot_write(both_reachable):
+    with psycopg.connect(READONLY_DSN) as conn, conn.cursor() as cur:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(
                 "insert into sessions (session_id) values ('TEST-READONLY-CHECK')"
@@ -133,26 +165,24 @@ def test_finops_admin_can_write(both_reachable):
         conn.commit()
 
 
-def test_finops_does_not_own_the_database_or_public_schema(both_reachable):
+def test_finops_admin_owns_the_database_and_app_tables(both_reachable):
     # Table-level grants alone aren't enough: on Postgres 15+, schema
     # `public` is owned by the pseudo-role pg_database_owner, which
     # transparently grants the privileges of whoever owns the *database*.
-    # If finops still owned the finops database, it would still
-    # effectively own schema public (CREATE, and DROP SCHEMA CASCADE)
-    # regardless of every table-level REVOKE above.
+    # finops_admin must own both the database and the app tables for
+    # finops_readonly's grants (and the absence of any grant to write)
+    # to actually mean what they appear to mean.
     with psycopg.connect(ADMIN_DSN) as conn, conn.cursor() as cur:
         cur.execute("select pg_get_userbyid(datdba) from pg_database where datname = 'finops'")
         assert cur.fetchone()[0] == "finops_admin"
-        cur.execute("select pg_get_userbyid(nspowner) from pg_namespace where nspname = 'public'")
-        # public's owner is the pseudo-role pg_database_owner itself (not
-        # resolved further by pg_get_userbyid), which is correct and safe
-        # now that finops_admin -- not finops -- owns the database it
-        # resolves through.
-        assert cur.fetchone()[0] == "pg_database_owner"
+        cur.execute(
+            "select tableowner from pg_tables where schemaname = 'public' and tablename = 'sessions'"
+        )
+        assert cur.fetchone()[0] == "finops_admin"
 ```
 
 Run: `pytest attribution/tests/test_finops_readonly.py -v` (before Step 2, or against a fresh DB without the migration applied)
-Expected: FAIL — `finops` can still write (no `InsufficientPrivilege` raised) and still owns the database, because the migration hasn't run yet.
+Expected: FAIL/ERROR — `finops_readonly` role doesn't exist yet, so the `both_reachable` fixture skips or the connection fails, because the migration hasn't run yet.
 
 - [ ] **Step 4: Confirm it passes after Step 2's migration is applied**
 
@@ -163,7 +193,7 @@ Expected: `4 passed`
 
 ```bash
 git add attribution/sql/003_finops_readonly_and_admin_role.sql attribution/tests/test_finops_readonly.py
-git commit -m "feat(attribution): split Postgres access into read-only finops + write-capable finops_admin"
+git commit -m "feat(attribution): split Postgres access into read-only finops_readonly + write-capable finops_admin"
 ```
 
 ---

@@ -92,15 +92,17 @@ VM (ingest API + Postgres)
            never given to any client
 
   Postgres :5432, bound to 127.0.0.1 only
-        ├─ `finops` role: READ-ONLY (GRANT SELECT only — real DB-level
-        │    enforcement, not just a convention)
-        └─ admin/write role: used only by the ingest API (server-side
+        ├─ `finops_readonly` role: READ-ONLY (GRANT SELECT only — real
+        │    DB-level enforcement, not just a convention; a fresh role,
+        │    not the original `finops` — see the implementation plan's
+        │    Task 1 for why the original bootstrap role can't be reused)
+        └─ `finops_admin` role: used only by the ingest API (server-side
              config) and directly by Noam for manual admin work
 
 Admin path (mitm-lab-admin skill, Noam + partners only)
   SSH tunnel (background, key-based, per-admin authorized_keys) ──►
     forwards :5432 only (no :8080 anymore — nothing remote to reach for
-    capture purposes) ──► psql, `finops` read-only role
+    capture purposes) ──► psql, `finops_readonly` role
 ```
 
 ## Trust setup (client-side, per OS)
@@ -169,8 +171,8 @@ Independent of the token decision, three cheap layers, all server-side:
 
 - DB schema (`sessions` / `raw_data` / `logs`) — untouched.
 - Read-only-by-default guardrail for the admin skill's DB-query
-  guidance — now *also* enforced at the DB level via `finops`'s `GRANT`,
-  not just convention.
+  guidance — now *also* enforced at the DB level via `finops_readonly`'s
+  `GRANT`, not just convention.
 - Never read the SSH private key's contents (admin skill).
 - JSONL-fallback-on-failure pattern (client-side).
 
