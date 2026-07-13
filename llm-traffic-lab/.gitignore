@@ -12,3 +12,4 @@ mitmproxy/certs/*
 .mitm-lab/
 ingest-api/certs/
 .hetzner-lab/
+.superpowers/
