@@ -34,6 +34,13 @@ SENSITIVE = {"authorization", "x-api-key", "cookie", "set-cookie", "anthropic-au
 # scoped on the command line.
 CLAUDE_HOSTS = ("anthropic.com", "claude.ai", "claudeusercontent.com")
 
+# asyncio.create_task() only holds a WEAK reference to the task it returns --
+# if nothing else references it, the task can be garbage-collected before it
+# ever runs (silently dropping the capture), especially under the bursty,
+# many-concurrent-requests traffic Desktop generates. Holding a strong
+# reference here, cleared via the done-callback, is the standard fix.
+_background_tasks: set = set()
+
 
 def _headers(headers) -> dict:
     out = {}
@@ -114,4 +121,6 @@ def response(flow: http.HTTPFlow) -> None:
     else:
         rec["response"]["body"] = _decode(flow.response.content or b"")
 
-    asyncio.create_task(ingest_client.send(rec))
+    task = asyncio.create_task(ingest_client.send(rec))
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
