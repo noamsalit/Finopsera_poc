@@ -1,6 +1,15 @@
 # `mitm-lab-connect` skill — design
 
-**Status: approved, ready for implementation planning.** Supersedes
+**Status: superseded, 2026-07-13.** Replaced by
+`docs/specs/local-mitm-capture-and-ingest-api.md` — the direction changed
+from remote-VM CLI-only capture (SSH tunnel for everything) to local
+`mitmproxy --mode local` capture on each user's own machine (covering
+Desktop too), shipping data to a small public ingest API instead of a
+direct SSH-tunneled Postgres connection. Kept here as historical record of
+how the CLI-only direction was reached, including the live test protocol
+and its results.
+
+**Previous status: approved, ready for implementation planning.** Supersedes
 `docs/wip/mitm-lab-connect-skill.md` and
 `docs/wip/capture-scope-test-protocol.md`, which stay as historical record
 of how these decisions were reached (including a real empirical test round
