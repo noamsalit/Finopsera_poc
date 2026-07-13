@@ -55,12 +55,23 @@ $$;
 --    actually mean anything.
 reassign owned by finops to finops_admin;
 
--- 3. Strip finops's superuser bit -- as the original POSTGRES_USER for
+-- 3. Also reassign ownership of the *database itself*. REASSIGN OWNED
+--    (step 2) does not touch this. On Postgres 15+, the public schema is
+--    owned by the pseudo-role pg_database_owner, which transparently
+--    grants the privileges of whoever owns the database -- so without
+--    this step, finops would still effectively own schema public (via
+--    still owning the finops database) even after every other step
+--    below, and could still CREATE freely or DROP SCHEMA public CASCADE.
+--    Run while finops is still superuser (before step 4 strips it) so
+--    the ALTER DATABASE is guaranteed to be permitted.
+alter database finops owner to finops_admin;
+
+-- 4. Strip finops's superuser bit -- as the original POSTGRES_USER for
 --    this cluster it was created as a superuser, which bypasses every
---    GRANT/REVOKE check. Without this, step 4 is unenforceable.
+--    GRANT/REVOKE check. Without this, step 5 is unenforceable.
 alter role finops with nosuperuser;
 
--- 4. Now that finops is a plain, non-owning role, grants actually apply:
+-- 5. Now that finops is a plain, non-owning role, grants actually apply:
 --    read-only on every existing table, and on anything created later.
 grant select on all tables in schema public to finops;
 alter default privileges for role finops_admin in schema public
@@ -120,15 +131,33 @@ def test_finops_admin_can_write(both_reachable):
         conn.commit()
         cur.execute("delete from sessions where session_id = 'TEST-ADMIN-WRITE-CHECK'")
         conn.commit()
+
+
+def test_finops_does_not_own_the_database_or_public_schema(both_reachable):
+    # Table-level grants alone aren't enough: on Postgres 15+, schema
+    # `public` is owned by the pseudo-role pg_database_owner, which
+    # transparently grants the privileges of whoever owns the *database*.
+    # If finops still owned the finops database, it would still
+    # effectively own schema public (CREATE, and DROP SCHEMA CASCADE)
+    # regardless of every table-level REVOKE above.
+    with psycopg.connect(ADMIN_DSN) as conn, conn.cursor() as cur:
+        cur.execute("select pg_get_userbyid(datdba) from pg_database where datname = 'finops'")
+        assert cur.fetchone()[0] == "finops_admin"
+        cur.execute("select pg_get_userbyid(nspowner) from pg_namespace where nspname = 'public'")
+        # public's owner is the pseudo-role pg_database_owner itself (not
+        # resolved further by pg_get_userbyid), which is correct and safe
+        # now that finops_admin -- not finops -- owns the database it
+        # resolves through.
+        assert cur.fetchone()[0] == "pg_database_owner"
 ```
 
 Run: `pytest attribution/tests/test_finops_readonly.py -v` (before Step 2, or against a fresh DB without the migration applied)
-Expected: FAIL — `finops` can still write (no `InsufficientPrivilege` raised), because the migration hasn't run yet.
+Expected: FAIL — `finops` can still write (no `InsufficientPrivilege` raised) and still owns the database, because the migration hasn't run yet.
 
 - [ ] **Step 4: Confirm it passes after Step 2's migration is applied**
 
 Run: `pytest attribution/tests/test_finops_readonly.py -v`
-Expected: `3 passed`
+Expected: `4 passed`
 
 - [ ] **Step 5: Commit**
 
@@ -260,6 +289,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional
@@ -385,9 +415,9 @@ def bump_turn_count(cur, session_id: Optional[str]) -> None:
 def log_event(level: str, source: str, event: str, message: str = "",
               session_id: Optional[str] = None, raw_id: Optional[int] = None,
               context: Optional[dict] = None, dsn: str = DEFAULT_DSN) -> None:
-    """Best-effort write to the `logs` table. Never raises -- the server
-    process's own stdout/stderr logging (in server.py) is the fallback of
-    record if this fails, since there's no client-side fallback file
+    """Best-effort write to the `logs` table. Never raises -- falls back
+    to stdlib logging (captured in the server's own stdout/stderr) if the
+    write itself fails, since there's no client-side fallback file
     concern here (this process always has the real DB credential)."""
     try:
         conn = get_connection(dsn)
@@ -401,8 +431,9 @@ def log_event(level: str, source: str, event: str, message: str = "",
                  Jsonb(context) if context is not None else None),
             )
         conn.commit()
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.warning("store.log_event: could not write to logs table (%s): "
+                         "%s/%s/%s %s", exc, level, source, event, message)
 
 
 def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
@@ -569,6 +600,12 @@ def _valid_shape(rec) -> bool:
 
 class IngestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30  # socket-level read timeout -- a client that declares a
+    # Content-Length under MAX_BODY_BYTES but then sends slowly or never
+    # finishes would otherwise block this handler's thread indefinitely
+    # (ThreadingHTTPServer has no thread cap, so repeated stalls exhaust
+    # threads -- a real slow-loris risk for a service explicitly designed
+    # around abuse prevention).
 
     def log_message(self, fmt, *args):
         logging.info("%s - %s", self.client_address[0], fmt % args)
@@ -1123,32 +1160,48 @@ Expected: prints the "Wrote ..." line; `ingest-api/certs/ingest-api-cert.pem` an
 
 ```powershell
 # scripts/setup-local-capture.ps1
-# One-time-ish setup for local mitm capture: generates a shared ingest
-# token if one doesn't exist yet, stores local config, trusts the mitm CA
-# (OS store + NODE_EXTRA_CA_CERTS + SSL_CERT_FILE), and prints the exact
+# One-time-ish setup for local mitm capture: reads the shared ingest
+# token from a file you were given (or generates one locally if you're
+# testing solo, with no file to point at), stores local config -- host,
+# token, and the ingest API's own cert path -- trusts the mitm CA (OS
+# store + NODE_EXTRA_CA_CERTS + SSL_CERT_FILE), and prints the exact
 # command to start capture. See docs/specs/local-mitm-capture-and-ingest-api.md.
 
 $ErrorActionPreference = "Stop"
 $configDir = ".mitm-lab"
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
 $configPath = Join-Path $configDir "connection.env"
+$ingestCertPath = (Resolve-Path "ingest-api/certs/ingest-api-cert.pem" -ErrorAction SilentlyContinue)
+if (-not $ingestCertPath) {
+    throw "ingest-api/certs/ingest-api-cert.pem not found -- run scripts/generate-ingest-api-cert.ps1 first."
+}
 
 if (-not (Test-Path $configPath)) {
     Write-Host "No local config found -- creating $configPath"
     $ingestHost = Read-Host "Ingest API host/IP (today: 127.0.0.1)"
-    $tokenFilePath = Read-Host "Path to the token file you were given (not the token itself)"
-    if (-not (Test-Path $tokenFilePath)) {
-        throw "No file found at '$tokenFilePath' -- check the path and try again."
+    $tokenFilePath = Read-Host "Path to the token file you were given (leave blank to generate one for solo local testing)"
+
+    if ([string]::IsNullOrWhiteSpace($tokenFilePath)) {
+        $ingestToken = -join ((1..48) | ForEach-Object { "{0:x}" -f (Get-Random -Maximum 16) })
+        Write-Host "No token file given -- generated a local-only token for solo testing."
+        Write-Host "This is NOT how real multi-user distribution works (spec: admin generates one, hands it out via Drive) -- fine for today's local validation only."
+    } else {
+        if (-not (Test-Path $tokenFilePath)) {
+            throw "No file found at '$tokenFilePath' -- check the path and try again."
+        }
+        $ingestToken = (Get-Content -Path $tokenFilePath -Raw).Trim()
+        if ([string]::IsNullOrWhiteSpace($ingestToken)) {
+            throw "Token file at '$tokenFilePath' is empty."
+        }
+        Write-Host "Token read from $tokenFilePath -- the token file itself is no longer needed after this."
     }
-    $ingestToken = (Get-Content -Path $tokenFilePath -Raw).Trim()
-    if ([string]::IsNullOrWhiteSpace($ingestToken)) {
-        throw "Token file at '$tokenFilePath' is empty."
-    }
+
     @"
 INGEST_URL=https://$($ingestHost):8090/ingest
 INGEST_TOKEN=$ingestToken
+INGEST_API_CERT=$ingestCertPath
 "@ | Set-Content -Path $configPath -Encoding ascii
-    Write-Host "Token read from $tokenFilePath and stored in $configPath -- the token file itself is no longer needed."
+    Write-Host "Wrote $configPath"
 }
 
 # mitmproxy needs one run to generate its CA before we can install/trust it.
@@ -1173,7 +1226,9 @@ if (Test-Path $mitmCaCert) {
 [System.Environment]::SetEnvironmentVariable("SSL_CERT_FILE", $mitmCaCert, "User")
 
 Write-Host ""
-Write-Host "Setup complete. To start capture:"
+Write-Host "Setup complete. Before starting capture, load $configPath into this shell session:"
+Write-Host "  Get-Content $configPath | ForEach-Object { if (`$_ -match '^([^=]+)=(.*)$') { Set-Item -Path (`"env:`" + `$Matches[1]) -Value `$Matches[2] } }"
+Write-Host "Then start capture:"
 Write-Host "  mitmproxy\.venv\Scripts\mitmdump.exe --mode local:Claude,claude.exe -s mitmproxy\addon.py"
 Write-Host ""
 Write-Host "Note: this may trigger a Windows admin-elevation prompt (WinDivert driver access) -- approve it once."
@@ -1296,10 +1351,15 @@ curl.exe -k https://localhost:8090/health                 # {"status": "ok"}
 
 - [ ] **Step 2: Start local capture**
 
+`ingest_client.py` reads `INGEST_URL`/`INGEST_TOKEN`/`INGEST_API_CERT` from the process environment at import time — `.mitm-lab/connection.env` (Task 5) is not auto-loaded by PowerShell, so load it into this shell **before** starting `mitmdump`, in the same terminal/session that will run it:
+
 ```powershell
+Get-Content .mitm-lab\connection.env | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path ("env:" + $Matches[1]) -Value $Matches[2] } }
 mitmproxy\.venv\Scripts\mitmdump.exe --mode local:claude.exe,Claude.exe -s mitmproxy\addon.py
 ```
 Leave running in its own terminal. If process-name scoping doesn't match anything (verify via Step 3), fall back to `--mode local` (no process filter — the addon's own `CLAUDE_HOSTS` allowlist still keeps unrelated traffic out of the ingest API) and note the working process-name syntax for later.
+
+If a captured record doesn't show up in Step 4's query, check first whether it silently fell back to the local JSONL file (`data/mitm-local-capture.jsonl`) or the rotating log (`data/mitm-ingest-client.log`) — that means either the env vars above weren't actually loaded into *this* terminal, or `INGEST_API_CERT` doesn't point at a valid cert (both were real gaps caught in this plan's own review before implementation).
 
 - [ ] **Step 3: Headless CLI capture (known-good baseline, matches last session's confirmed-working pattern)**
 
