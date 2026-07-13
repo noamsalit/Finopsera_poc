@@ -27,7 +27,7 @@ step requiring payment info); everything after that is scripted.
 
 ## VM
 
-- **Size**: Hetzner CX22 (2 vCPU, 4 GB RAM, 40 GB disk) — comfortably
+- **Size**: Hetzner CX23 (2 vCPU, 4 GB RAM, 40 GB disk -- Hetzner renamed this tier from CX22 after this design was written; same specs) — comfortably
   enough for Postgres plus the ingest API's tiny Python process at this
   traffic volume; cheap to resize later if ever needed.
 - **OS**: Ubuntu 24.04 LTS.
@@ -71,7 +71,7 @@ The script:
 1. Creates the SSH key resource (if not already present) from Noam's
    public key.
 2. Creates the Firewall resource (rules above).
-3. Creates the CX22 VM in fsn1, Ubuntu 24.04, attached to the firewall
+3. Creates the CX23 VM in fsn1, Ubuntu 24.04, attached to the firewall
    and SSH key, with automatic backups enabled.
 4. Waits for the VM to be reachable, prints its public IP.
 

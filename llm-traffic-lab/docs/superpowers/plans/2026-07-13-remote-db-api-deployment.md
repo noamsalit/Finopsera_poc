@@ -4,13 +4,13 @@
 
 **Goal:** Move Postgres + the ingest API from "running locally on Noam's laptop" to a real, always-on Hetzner Cloud VM with a public IP, migrating today's captured data onto it.
 
-**Architecture:** A single Hetzner CX22 VM (Ubuntu 24.04, fsn1), firewalled to expose only SSH (22) and the ingest API (8090) — Postgres (5432) is never internet-facing. Provisioned via a plain bash script driving the `hcloud` CLI. Software deployed is the exact same Docker Compose stack already built and validated locally today, unmodified except the ingest API's bind address and fresh TLS cert/token for the real IP.
+**Architecture:** A single Hetzner CX23 VM (renamed from CX22 by Hetzner after this plan was written -- same specs) (Ubuntu 24.04, fsn1), firewalled to expose only SSH (22) and the ingest API (8090) — Postgres (5432) is never internet-facing. Provisioned via a plain bash script driving the `hcloud` CLI. Software deployed is the exact same Docker Compose stack already built and validated locally today, unmodified except the ingest API's bind address and fresh TLS cert/token for the real IP.
 
 **Tech Stack:** Hetzner Cloud (`hcloud` CLI), Docker + Docker Compose, Postgres 17, bash (provisioning + remote setup scripts — this is Linux-target work, unlike this project's existing `.ps1` scripts which configure the Windows client side).
 
 ## Global Constraints
 
-- Provider: Hetzner Cloud, region `fsn1` (Nuremberg), server type `cx22`, image `ubuntu-24.04`.
+- Provider: Hetzner Cloud, region `fsn1` (Nuremberg), server type `cx23`, image `ubuntu-24.04`.
 - Firewall: inbound 22 and 8090 only; everything else (including 5432) denied; outbound open.
 - Hetzner's built-in automatic server backups enabled on the VM.
 - Provisioning via `hcloud` CLI script, not Terraform.
@@ -84,7 +84,7 @@ VM_NAME="finops-mitm-lab"
 SSH_KEY_NAME="finops-mitm-lab-admin"
 FIREWALL_NAME="finops-mitm-lab-fw"
 REGION="fsn1"
-SERVER_TYPE="cx22"
+SERVER_TYPE="cx23"
 IMAGE="ubuntu-24.04"
 SSH_PUB_KEY_PATH="${SSH_PUB_KEY_PATH:-$HOME/.ssh/id_ed25519.pub}"
 SSH_PRIV_KEY_PATH="${SSH_PUB_KEY_PATH%.pub}"
