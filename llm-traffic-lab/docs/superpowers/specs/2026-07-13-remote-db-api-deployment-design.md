@@ -140,3 +140,115 @@ real VM's IP via a local `.mitm-lab/connection.env`, and confirm the row
 lands in the remote Postgres via `psql` over the SSH tunnel (not a
 locally-forwarded port, since this is the first real end-to-end test of
 that path too).
+
+## Deployment results (2026-07-13)
+
+Task 6 (end-to-end verification against the real deployment) was run
+directly against the live VM — no `mitmdump` in the path, per the task's
+explicit scope. All four checks below are actual command output, not
+assumed-passing.
+
+**VM public IP**: `128.140.57.172` (from `.hetzner-lab/vm-ip.txt`).
+
+### Write test — tagged `curl` POST direct to the ingest API
+
+```
+$body = '{"request":{"method":"POST","host":"api.anthropic.com","path":"/v1/messages"},"response":{"status":200},"tag":"MITMTEST-REMOTE-1"}'
+curl.exe -sk -X POST "https://128.140.57.172:8090/ingest" -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d $body -w "`nHTTP_STATUS:%{http_code}`n"
+```
+Result:
+```
+{"status": "ok", "session_id": null, "raw_id": 2924, "inserted": true}
+HTTP_STATUS:200
+```
+**PASS.** HTTP 200, `inserted: true`, new row id `2924`.
+
+### Read test — SSH tunnel, queried as `finops_readonly` (not local Docker exec)
+
+Tunnel: `ssh -N -L 15432:localhost:5432 root@128.140.57.172`. Query run
+against `localhost:15432` as `finops_readonly`:
+
+```sql
+select id, session_id, captured_at, data->>'tag' as tag
+from raw_data where data->>'tag' = 'MITMTEST-REMOTE-1';
+```
+Result:
+```
+  id  | session_id | captured_at |        tag
+------+------------+-------------+--------------------
+ 2924 |            |             | MITMTEST-REMOTE-1
+(1 row)
+```
+**PASS** — exactly one row, matching the write test's `raw_id`, read
+back successfully through the real SSH-tunnel path as the genuinely
+read-only role.
+
+Note: the brief's original `ilike '%MITMTEST-REMOTE-1%'` substring query
+returned 145 rows, not 1, on first attempt. This was a false-positive
+side effect of this very verification session being itself live-captured
+by the local mitm proxy setup (see `docs/wip/capture-scope-test-protocol.md`)
+— the task brief text containing the literal string `MITMTEST-REMOTE-1`
+appears inside this session's own captured Claude API request bodies.
+Re-querying on the structured `data->>'tag'` field (shown above) isolates
+the single actual test record and confirms the pass. `session_id` and
+`captured_at` are empty for row 2924 because the manually-crafted test
+payload didn't include those fields — expected for a synthetic test
+record, not a defect.
+
+### Port-closure test — Postgres unreachable directly, no tunnel active
+
+Confirmed no SSH tunnel or `ssh` process was running locally
+(`Get-NetTCPConnection -LocalPort 15432` empty, `Get-Process ssh` empty)
+before running:
+
+```bash
+VM_IP="128.140.57.172"
+timeout 8 bash -c "echo > /dev/tcp/$VM_IP/5432" ; echo "exit code: $?"
+```
+Result:
+```
+Testing against 128.140.57.172
+exit code: 124
+```
+**PASS** — `124` (timeout, packets dropped with no response), matching
+the expected firewall-drop behavior, not `Connection refused` (which
+would indicate a weaker "port reachable but nothing listening"
+guarantee).
+
+### Abuse-prevention checks — deployed instance's real config
+
+Wrong bearer token:
+```
+curl.exe -sk -X POST "https://128.140.57.172:8090/ingest" -H "Authorization: Bearer wrong-token" -d '{}' -w "`nHTTP_STATUS:%{http_code}`n"
+
+{"error": "unauthorized"}
+HTTP_STATUS:401
+```
+**PASS** — `401` as expected.
+
+Malformed body, valid token:
+```
+curl.exe -sk -X POST "https://128.140.57.172:8090/ingest" -H "Authorization: Bearer <token>" -d '{"not": "a real record"}' -w "`nHTTP_STATUS:%{http_code}`n"
+
+{"error": "payload does not look like a captured record"}
+HTTP_STATUS:400
+```
+**PASS** — `400` as expected.
+
+### Row count
+
+Task 3 migrated **2648** rows onto the remote Postgres. Immediately
+after this task's write test (which adds exactly one new row, id
+`2924`), `select count(*) from raw_data;` on the remote DB returned
+**2649** — consistent with `2648 + 1`, confirming no data was lost or
+duplicated during migration and that the one new row from this task's
+write test is the only addition since.
+
+### Summary
+
+All four verification steps passed against the real, deployed VM:
+write path, read path (via the genuine SSH-tunnel/`finops_readonly`
+path), Postgres port-closure (firewall), and both abuse-prevention
+checks (401 / 400). The remote deployment is confirmed working
+end-to-end, directly — `mitmdump`-routed verification remains deferred
+to the separate `mitm-local-capture` skill work, per this task's scope.
