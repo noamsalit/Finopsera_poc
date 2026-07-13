@@ -1,36 +1,38 @@
+# mitmproxy/addon.py
 """
-Mode D — subscription capture via mitmproxy (TLS interception).
+Local capture mode -- mitmproxy --mode local (OS-level interception, no
+HTTPS_PROXY needed). Captures Claude Code CLI + Claude Desktop traffic on
+this machine and ships it to the ingest API. See
+docs/specs/local-mitm-capture-and-ingest-api.md.
 
-Runs as a FORWARD proxy. Claude Code is pointed at it with HTTPS_PROXY and trusts
-mitmproxy's CA via NODE_EXTRA_CA_CERTS, so it keeps talking to api.anthropic.com
-with its normal subscription OAuth token. Billing stays on your Pro/Max plan and
-we capture the traffic in transit — no ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY.
+Trust: this machine's CA must be trusted by each surface separately (OS
+trust store for Chat's Chromium renderer; NODE_EXTRA_CA_CERTS +
+SSL_CERT_FILE for the CLI and the Code pane's Bun subprocess) -- handled
+by scripts/setup-local-capture.ps1 (Task 5), not this addon. The Electron
+main process and the Cowork VM may still refuse regardless; that's an
+accepted blind spot, not something this addon claims to solve.
 
-Logs request + response (headers, body, reassembled SSE) to
-data/mitm-subscription.jsonl. Auth/cookie headers are masked by default
-(set REDACT_SECRETS=false to keep them).
-
-Note: mitmproxy buffers each response before this hook fires, so Claude Code's
-live token streaming will appear in bursts rather than token-by-token. Faithful
-for capture; slightly less smooth for interactive use.
+Logs are handled entirely by ingest_client.py now -- this addon never
+touches Postgres and never holds a DB credential.
 """
+import asyncio
 import json
-import logging
 import os
 import time
-from pathlib import Path
 
 from mitmproxy import http
 
-import db
+import ingest_client
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = DATA_DIR / "mitm-subscription.jsonl"
-HOST_FILTER = os.environ.get("HOST_FILTER", "api.anthropic.com")
+HOST_FILTER = os.environ.get("HOST_FILTER", "")  # empty = use the built-in Claude-host allowlist below
 REDACT = os.environ.get("REDACT_SECRETS", "true").lower() != "false"
 
 SENSITIVE = {"authorization", "x-api-key", "cookie", "set-cookie", "anthropic-auth-token"}
+# Local mode sees every process's traffic on this machine; this allowlist
+# keeps unrelated traffic (git, browsers, everything else) from ever
+# reaching the ingest API, independent of how --mode local:<process> is
+# scoped on the command line.
+CLAUDE_HOSTS = ("anthropic.com", "claude.ai", "claudeusercontent.com")
 
 
 def _headers(headers) -> dict:
@@ -77,18 +79,16 @@ def _parse_sse(text: str) -> list:
     return events
 
 
-def _write_jsonl(rec: dict) -> None:
-    with LOG_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-
-
 def response(flow: http.HTTPFlow) -> None:
-    if HOST_FILTER and HOST_FILTER not in flow.request.pretty_host:
+    host = flow.request.pretty_host
+    if HOST_FILTER:
+        if HOST_FILTER not in host:
+            return
+    elif not any(h in host for h in CLAUDE_HOSTS):
         return
 
     content_type = flow.response.headers.get("content-type", "")
     is_sse = "text/event-stream" in content_type
-    # .content is decompressed by mitmproxy (raw_content is on-the-wire bytes)
     body_text = flow.response.get_text(strict=False) or ""
 
     rec = {
@@ -114,8 +114,4 @@ def response(flow: http.HTTPFlow) -> None:
     else:
         rec["response"]["body"] = _decode(flow.response.content or b"")
 
-    try:
-        db.ingest(rec)
-    except Exception as exc:
-        _write_jsonl(rec)
-        logging.warning("mitm-subscription: DB insert failed (%s); wrote fallback to %s", exc, LOG_FILE)
+    asyncio.create_task(ingest_client.send(rec))
