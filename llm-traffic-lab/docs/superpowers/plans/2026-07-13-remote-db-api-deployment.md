@@ -542,34 +542,20 @@ git commit -m "feat(deploy): parameterize the ingest API's bind address, deploy 
 **Interfaces:**
 - Consumes: everything from Tasks 1-5.
 
-- [ ] **Step 1: Point a local connection.env at the real deployment**
+This verifies the *deployment itself* (VM, firewall, Postgres, ingest API) in isolation — a direct `curl` against the real ingest API, not routed through `mitmdump`. Exercising the local capture pipeline against this new remote endpoint is part of the deferred `mitm-local-capture` skill work (out of scope here, per the design), not this deployment's own verification.
+
+- [ ] **Step 1: POST a tagged test record directly to the deployed ingest API**
 
 Run (PowerShell, from `llm-traffic-lab/`):
 ```powershell
 $vmIp = (Get-Content .hetzner-lab\vm-ip.txt).Trim()
 $token = (Get-Content .hetzner-lab\ingest-token.txt).Trim()
-$certPath = (Resolve-Path "ingest-api-remote\certs\ingest-api-cert.pem").Path
-@"
-INGEST_URL=https://$($vmIp):8090/ingest
-INGEST_TOKEN=$token
-INGEST_API_CERT=$certPath
-"@ | Set-Content -Path .hetzner-lab\connection-remote.env -Encoding ascii
+$body = '{"request":{"method":"POST","host":"api.anthropic.com","path":"/v1/messages"},"response":{"status":200},"tag":"MITMTEST-REMOTE-1"}'
+curl.exe -sk -X POST "https://$($vmIp):8090/ingest" -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d $body -w "`nHTTP_STATUS:%{http_code}`n"
 ```
+Expected: `HTTP_STATUS:200` (the exact response body depends on `ingest-api/server.py`'s success response, but the status code is the pass/fail signal here).
 
-- [ ] **Step 2: Load it and run a headless CLI capture test**
-
-Run (in a fresh terminal, so mitmdump/env state from earlier local testing doesn't interfere):
-```powershell
-Get-Content .hetzner-lab\connection-remote.env | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path ("env:" + $Matches[1]) -Value $Matches[2] } }
-mitmproxy\.venv\Scripts\mitmdump.exe --mode local:Claude,claude.exe -s mitmproxy\addon.py
-```
-In another terminal:
-```powershell
-claude -p "Reply with exactly the word: done. Tag: MITMTEST-REMOTE-1"
-```
-Expected: `done`.
-
-- [ ] **Step 3: Verify it landed on the remote Postgres, via the real SSH tunnel (not local Docker exec)**
+- [ ] **Step 2: Verify it landed on the remote Postgres, via the real SSH tunnel (not local Docker exec)**
 
 In one terminal (leave running):
 ```bash
@@ -582,6 +568,6 @@ psql "host=localhost port=15432 dbname=finops user=finops_readonly password=fino
 ```
 Expected: one row. Note this query runs as `finops_readonly` deliberately — the first real proof that the read-only tunnel path works end-to-end against production, not just against the local stand-in.
 
-- [ ] **Step 4: Record results**
+- [ ] **Step 3: Record results**
 
 Append a dated results note to `docs/superpowers/specs/2026-07-13-remote-db-api-deployment-design.md` (or a new dated file) recording: the VM's public IP, confirmation the `MITMTEST-REMOTE-1` capture succeeded end-to-end, and the row-count match from Task 3 — same evidence-over-assumption pattern used for today's local verification.
