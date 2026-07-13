@@ -7,7 +7,7 @@ services:
   ingest-api:
     build: ./ingest-api
     ports:
-      - "127.0.0.1:8090:8090"
+      - "${INGEST_BIND:-127.0.0.1}:8090:8090"
     environment:
       - INGEST_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
       - INGEST_TOKEN=${INGEST_TOKEN}
