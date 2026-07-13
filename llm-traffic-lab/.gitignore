@@ -11,3 +11,4 @@ mitmproxy/certs/*
 !mitmproxy/certs/.gitkeep
 .mitm-lab/
 ingest-api/certs/
+.hetzner-lab/
