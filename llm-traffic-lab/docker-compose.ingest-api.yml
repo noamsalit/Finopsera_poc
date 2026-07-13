@@ -1,0 +1,24 @@
+# docker-compose.ingest-api.yml
+# Ingest API -- see docs/specs/local-mitm-capture-and-ingest-api.md.
+# Bound to 127.0.0.1 for today's local validation, where this machine
+# stands in for a future real VM. A real deployment would bind 0.0.0.0
+# on that VM instead, since this service is meant to be genuinely public.
+services:
+  ingest-api:
+    build: ./ingest-api
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      - INGEST_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
+      - INGEST_TOKEN=${INGEST_TOKEN}
+      - INGEST_TLS_CERT=/certs/ingest-api-cert.pem
+      - INGEST_TLS_KEY=/certs/ingest-api-key.pem
+    volumes:
+      - ./ingest-api/certs:/certs:ro
+    networks:
+      - finops-net
+    restart: unless-stopped
+
+networks:
+  finops-net:
+    external: true
