@@ -335,6 +335,8 @@ git commit -m "feat(deploy): install Docker on the VM, bring up remote Postgres,
 
 **Context:** Use `pg_dump --data-only --no-owner --no-privileges` against the **local** Postgres — data only, since the remote already has the schema (created by the same `sql/001_schema.sql`/`002_logs.sql` that ran locally). A full schema+data dump would fail with "relation already exists" against the remote's already-initialized schema.
 
+**Important — local capture is still live while this runs.** `mitmdump` may still be actively writing to the local `raw_data` table throughout this migration (background Desktop traffic, the session's own conversation, etc.), so `select count(*) from raw_data` on the local side is a moving target, not a stable number — it will keep climbing even after the dump completes. The dump itself is a single consistent point-in-time snapshot (Postgres MVCC), so its row count is fixed the instant `pg_dump` starts. **Verify against that snapshot count, captured by the script itself at dump time — never against a fresh, separately-run local count query**, which will almost always disagree with the remote by however many rows landed locally in the intervening time and is not a real discrepancy.
+
 - [ ] **Step 1: Write the migration script**
 
 ```bash
@@ -344,10 +346,23 @@ git commit -m "feat(deploy): install Docker on the VM, bring up remote Postgres,
 # Postgres. Data-only dump/restore -- the remote schema already exists
 # (created by the same sql/001+002 that ran locally, mounted as
 # Postgres init scripts on both sides).
+#
+# Local capture may still be running while this executes, so the local
+# raw_data count is a moving target -- this script captures the row
+# count of the dump's own snapshot (COUNT_FILE) at dump time, which is
+# the correct number to verify the remote against, not a fresh local
+# count taken after the fact.
 set -euo pipefail
 
 VM_IP="$(cat .hetzner-lab/vm-ip.txt)"
 DUMP_FILE=".hetzner-lab/finops-data-dump.sql"
+COUNT_FILE=".hetzner-lab/migrated-row-count.txt"
+
+echo "Snapshotting the local row count immediately before dumping..."
+docker compose -f attribution/docker-compose.yml exec -T postgres \
+  psql -U finops_admin -d finops -t -A -c "select count(*) from raw_data;" \
+  > "$COUNT_FILE"
+echo "Snapshot count: $(cat "$COUNT_FILE")"
 
 echo "Dumping local data (data-only)..."
 docker compose -f attribution/docker-compose.yml exec -T postgres \
@@ -365,7 +380,7 @@ ssh root@"$VM_IP" '
     psql -U finops_admin -d finops -v ON_ERROR_STOP=1 -f /tmp/dump.sql
 '
 
-echo "Migration complete."
+echo "Migration complete. Verify remote's raw_data count against $COUNT_FILE ($(cat "$COUNT_FILE")), not a fresh local count query."
 ```
 
 - [ ] **Step 2: Run it**
@@ -375,20 +390,16 @@ Run (from `llm-traffic-lab/`):
 chmod +x scripts/migrate-data-to-remote.sh
 ./scripts/migrate-data-to-remote.sh
 ```
-Expected: no errors, ends with `Migration complete.`
+Expected: no errors, ends with `Migration complete. Verify remote's raw_data count against .hetzner-lab/migrated-row-count.txt (<N>), not a fresh local count query.`
 
-- [ ] **Step 3: Verify row counts match**
+- [ ] **Step 3: Verify the remote count matches the dump's own snapshot count**
 
-Run:
 ```bash
-docker compose -f attribution/docker-compose.yml exec -T postgres psql -U finops_admin -d finops -c "select count(*) from raw_data;"
-```
-Note the count, then:
-```bash
+echo "Snapshot count (captured at dump time): $(cat .hetzner-lab/migrated-row-count.txt)"
 VM_IP="$(cat .hetzner-lab/vm-ip.txt)"
 ssh root@"$VM_IP" 'cd /opt/finops-mitm-lab && docker compose -f attribution/docker-compose.yml exec -T postgres psql -U finops_admin -d finops -c "select count(*) from raw_data;"'
 ```
-Expected: the same count on both sides.
+Expected: the remote count equals the snapshot count from `.hetzner-lab/migrated-row-count.txt` exactly. Do **not** compare against a fresh `select count(*)` run against local Postgres right now — if local capture is still running, that number has already moved on and comparing against it will produce a false mismatch.
 
 - [ ] **Step 4: Commit**
 
