@@ -526,7 +526,18 @@ curl.exe -sk "https://$VM_IP:8090/health"
 ```
 Expected: `{"status": "ok"}` — reached from Noam's laptop, over the internet, not localhost. This is the first real test that the firewall + public bind + TLS cert all work together.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 6: Verify the live service is actually serving the cert generated in Task 4**
+
+`curl -k` (used above) skips certificate verification entirely, so Step 5 alone doesn't prove the *right* cert is mounted -- only that *some* TLS handshake succeeds. Confirm directly:
+
+Run (Git Bash):
+```bash
+VM_IP="$(cat .hetzner-lab/vm-ip.txt)"
+echo | openssl s_client -connect "$VM_IP:8090" 2>/dev/null | openssl x509 -noout -subject -ext subjectAltName
+```
+Expected: `subject=CN = <VM_IP>` and `IP Address:<VM_IP>` under `X509v3 Subject Alternative Name` -- matches the cert generated in Task 4, confirming the container is serving the file actually mounted at `/certs/ingest-api-cert.pem`, not some other/stale cert.
+
+- [ ] **Step 7: Commit**
 
 ```bash
 git add docker-compose.ingest-api.yml
@@ -568,6 +579,32 @@ psql "host=localhost port=15432 dbname=finops user=finops_readonly password=fino
 ```
 Expected: one row. Note this query runs as `finops_readonly` deliberately — the first real proof that the read-only tunnel path works end-to-end against production, not just against the local stand-in.
 
-- [ ] **Step 3: Record results**
+- [ ] **Step 3: Confirm Postgres is genuinely unreachable directly (not just configured to be)**
+
+Task 1's firewall verification only checked Hetzner's firewall *configuration* — this step proves it holds in practice, from a real external client, matching this project's evidence-over-assumption pattern. Run (Git Bash, **without** the SSH tunnel from Step 2 running):
+```bash
+VM_IP="$(cat .hetzner-lab/vm-ip.txt)"
+timeout 8 bash -c "echo > /dev/tcp/$VM_IP/5432" ; echo "exit code: $?"
+```
+Expected: `exit code: 124` (timeout — the connection attempt got no response at all, consistent with the firewall dropping the packets rather than the port simply being unused). Do **not** expect `Connection refused` — that would indicate the port is reachable but nothing's listening, which is a different (weaker) guarantee than what the firewall is supposed to provide.
+
+- [ ] **Step 4: Confirm the ingest API's abuse-prevention layer works on the real deployment**
+
+Same checks already validated locally — re-run here because the *deployed* instance's config (real token, real TLS termination) could differ from what local testing exercised.
+
+Run:
+```bash
+VM_IP="$(cat .hetzner-lab/vm-ip.txt)"
+curl.exe -sk -X POST "https://$($VM_IP):8090/ingest" -H "Authorization: Bearer wrong-token" -d '{}' -w "`nHTTP_STATUS:%{http_code}`n"
+```
+Expected: `HTTP_STATUS:401`.
+
+```bash
+token="$(cat .hetzner-lab/ingest-token.txt)"
+curl.exe -sk -X POST "https://$($VM_IP):8090/ingest" -H "Authorization: Bearer $token" -d '{"not": "a real record"}' -w "`nHTTP_STATUS:%{http_code}`n"
+```
+Expected: `HTTP_STATUS:400`.
+
+- [ ] **Step 5: Record results**
 
 Append a dated results note to `docs/superpowers/specs/2026-07-13-remote-db-api-deployment-design.md` (or a new dated file) recording: the VM's public IP, confirmation the `MITMTEST-REMOTE-1` capture succeeded end-to-end, and the row-count match from Task 3 — same evidence-over-assumption pattern used for today's local verification.
