@@ -123,12 +123,37 @@ class IngestHandler(BaseHTTPRequestHandler):
         self._send(200, {"status": "ok", **result})
 
 
-def make_server() -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), IngestHandler)
+class TLSThreadingHTTPServer(ThreadingHTTPServer):
+    """Wraps each accepted connection in TLS inside its own worker thread,
+    instead of wrapping the listening socket itself. Wrapping the listening
+    socket makes the TLS handshake part of accept() on the single main
+    accept-loop thread -- any client that opens a TCP connection and never
+    completes the handshake (routine background noise for a public IP;
+    port scanners do this constantly) blocks that thread forever, which
+    wedges the entire server since no other connection can ever be
+    accepted again. Handshaking per-connection, with a timeout, means a
+    single bad handshake only drops that one connection."""
+
+    def __init__(self, server_address, handler_class, ssl_context):
+        super().__init__(server_address, handler_class)
+        self._ssl_context = ssl_context
+
+    def finish_request(self, request, client_address):
+        request.settimeout(10)  # bound handshake time so a stalled client can't hold a thread forever
+        try:
+            tls_request = self._ssl_context.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError) as exc:
+            logging.info("TLS handshake failed from %s: %s", client_address[0], exc)
+            request.close()
+            return
+        tls_request.settimeout(None)
+        self.RequestHandlerClass(tls_request, client_address, self)
+
+
+def make_server() -> TLSThreadingHTTPServer:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(certfile=CERT_FILE, keyfile=KEY_FILE)
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    return server
+    return TLSThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), IngestHandler, ctx)
 
 
 if __name__ == "__main__":
