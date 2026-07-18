@@ -29,6 +29,14 @@ LOG_FILE_PATH = DATA_DIR / "mitm-ingest-client.log"
 LOG_FILE_MAX_BYTES = 50 * 1024 * 1024
 LOG_FILE_BACKUP_COUNT = 5
 
+# Must match, character-for-character, the prefix install.ps1's
+# Invoke-Verification embeds at the start of its "claude -p" verification
+# prompt (after this prefix it appends a per-run nonce). Only bodies
+# containing this marker get a body snippet logged locally (see
+# _send_sync) -- ordinary production requests never contain it, so they log
+# no extra content, same as before commit 901128e.
+VERIFICATION_MARKER = "mitm-local-capture-verify-marker:"
+
 _file_logger: Optional[logging.Logger] = None
 
 
@@ -111,12 +119,25 @@ def _send_sync(rec: dict) -> None:
         # prompt or tool defs. For a single-turn "claude -p" call (no prior
         # conversation history) the prompt text is the entire messages[0]
         # content and immediately follows, so 2KB leaves a comfortable margin
-        # past that offset. Small enough to not meaningfully bloat the
-        # rotating log's long-term capacity (50MB x 5 backups) for ordinary
-        # production requests, which this snippet is NOT captured for in the
-        # unmodified production ingest_client.py.
-        body_snippet = body[:2048].decode("utf-8", errors="replace")
-        _log_locally("INFO", "ingest_ok", body_snippet)
+        # past that offset.
+        #
+        # This snippet must NOT be logged for ordinary production requests --
+        # doing so unconditionally would permanently retain up to 2KB of real
+        # prompt/message content in this plaintext rotating log (up to 250MB
+        # across the 5x50MB backups) for every captured request on an
+        # installed machine, which is a real increase in local at-rest
+        # exposure this fix never intended to cause. So it's gated on
+        # VERIFICATION_MARKER, which must match, character-for-character, the
+        # prefix install.ps1's Invoke-Verification embeds in its "claude -p"
+        # verification prompt. Ordinary user prompts essentially never
+        # contain this marker by coincidence, so this keeps normal production
+        # ingest_ok lines identical to pre-901128e (empty message) while
+        # still letting Invoke-Verification reliably grep its own nonce.
+        if VERIFICATION_MARKER.encode("utf-8") in body:
+            body_snippet = body[:2048].decode("utf-8", errors="replace")
+            _log_locally("INFO", "ingest_ok", body_snippet)
+        else:
+            _log_locally("INFO", "ingest_ok")
     except Exception as exc:
         _write_jsonl_fallback(rec)
         _log_locally("ERROR", "ingest_failed", str(exc))

@@ -174,8 +174,17 @@ function Invoke-Verification {
     # verification prompt and requiring it to appear in the matched log line
     # (see ingest_client.py's ingest_ok body snippet) scopes the check to
     # this specific verification call.
+    #
+    # The "mitm-local-capture-verify-marker:" prefix must match character-for-
+    # character the VERIFICATION_MARKER constant checked in ingest_client.py's
+    # _send_sync -- that's what tells ingest_client.py this is a verification
+    # call (so it should log a body snippet at all) rather than ordinary
+    # production traffic (which logs no snippet). The marker alone is not
+    # enough to scope a single run, since it's the same string on every
+    # verification -- the nonce appended after it is what distinguishes this
+    # run from a stale marker-containing line left over from a previous one.
     $nonce = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
-    & claude -p "mitm verify test $nonce" | Out-Null
+    & claude -p "mitm-local-capture-verify-marker: $nonce" | Out-Null
 
     $deadline = (Get-Date).AddSeconds(20)
     $result = $null
