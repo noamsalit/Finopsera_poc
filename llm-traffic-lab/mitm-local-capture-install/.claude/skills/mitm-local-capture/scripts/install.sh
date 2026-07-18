@@ -8,7 +8,7 @@
 # docs/superpowers/plans/2026-07-18-mitm-local-capture-skill-packaging.md.
 set -euo pipefail
 
-BUNDLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+BUNDLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SKILL_SOURCE_DIR="$BUNDLE_ROOT/.claude/skills/mitm-local-capture"
 INSTALL_DIR="$HOME/.claude/skills/mitm-local-capture"
 LABEL="com.finopsera.mitm-local-capture"
@@ -140,6 +140,11 @@ register_persistence() {
         return
     fi
     mkdir -p "$HOME/Library/LaunchAgents" "$INSTALL_DIR/data"
+    # NOTE for uninstall.sh (Task 7): KeepAlive below means launchd will
+    # immediately relaunch this job if killed, so uninstall MUST
+    # `launchctl unload "$PLIST_PATH"` before removing $INSTALL_DIR, or it
+    # will hit the same file-lock problem uninstall.ps1 originally had
+    # (fixed there via Stop-ScheduledTask before removal).
     cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
