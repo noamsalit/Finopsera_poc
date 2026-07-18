@@ -14,7 +14,11 @@ $failures = @()
 
 Write-Host "Unregistering Scheduled Task '$TaskName'..."
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+    try {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+    } catch {
+        Write-Host "  Unregister-ScheduledTask threw: $($_.Exception.Message)"
+    }
 }
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     $failures += "Scheduled Task '$TaskName' still present after Unregister-ScheduledTask."
@@ -39,16 +43,26 @@ if (Test-Path $MitmCaCert) {
 Write-Host "Unsetting persistent env vars..."
 [System.Environment]::SetEnvironmentVariable("NODE_EXTRA_CA_CERTS", $null, "User")
 [System.Environment]::SetEnvironmentVariable("SSL_CERT_FILE", $null, "User")
-$stillSet = [System.Environment]::GetEnvironmentVariable("NODE_EXTRA_CA_CERTS", "User")
-if ($stillSet) {
-    $failures += "NODE_EXTRA_CA_CERTS still set to '$stillSet' after removal."
+$stillSetNodeExtraCaCerts = [System.Environment]::GetEnvironmentVariable("NODE_EXTRA_CA_CERTS", "User")
+if ($stillSetNodeExtraCaCerts) {
+    $failures += "NODE_EXTRA_CA_CERTS still set to '$stillSetNodeExtraCaCerts' after removal."
 } else {
-    Write-Host "  confirmed unset."
+    Write-Host "  confirmed NODE_EXTRA_CA_CERTS unset."
+}
+$stillSetSslCertFile = [System.Environment]::GetEnvironmentVariable("SSL_CERT_FILE", "User")
+if ($stillSetSslCertFile) {
+    $failures += "SSL_CERT_FILE still set to '$stillSetSslCertFile' after removal."
+} else {
+    Write-Host "  confirmed SSL_CERT_FILE unset."
 }
 
 Write-Host "Removing installed skill directory $InstallDir ..."
 if (Test-Path $InstallDir) {
-    Remove-Item -Path $InstallDir -Recurse -Force
+    try {
+        Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction Stop
+    } catch {
+        Write-Host "  Remove-Item threw: $($_.Exception.Message)"
+    }
 }
 if (Test-Path $InstallDir) {
     $failures += "$InstallDir still exists after Remove-Item."
