@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -20,24 +21,33 @@ DEFAULT_DSN = os.environ.get(
     "host=localhost port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3",
 )
 
-_conn: Optional["psycopg.Connection"] = None
+# One connection per worker thread, not a single shared module-level
+# connection -- server.py runs on ThreadingHTTPServer, which handles each
+# request on its own thread, and a psycopg connection is not safe for
+# concurrent use from multiple threads at once. A shared connection let
+# two concurrent captures (routine under Desktop's bursty traffic, see
+# addon.py) desync the connection's protocol state, hanging it and every
+# later request that also landed on it -- this is what wedged the
+# deployed server after ~15-27h of normal traffic.
+_local = threading.local()
 
 
 def get_connection(dsn: str = DEFAULT_DSN) -> "psycopg.Connection":
-    global _conn
-    if _conn is None or _conn.closed:
-        _conn = psycopg.connect(dsn)
-    return _conn
+    conn = getattr(_local, "conn", None)
+    if conn is None or conn.closed:
+        conn = psycopg.connect(dsn)
+        _local.conn = conn
+    return conn
 
 
 def _reset_connection() -> None:
-    global _conn
-    if _conn is not None:
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
         try:
-            _conn.close()
+            conn.close()
         except Exception:
             pass
-        _conn = None
+        _local.conn = None
 
 
 def header_get(headers: dict, name: str) -> Optional[str]:
