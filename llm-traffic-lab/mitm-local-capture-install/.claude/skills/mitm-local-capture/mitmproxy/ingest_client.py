@@ -89,7 +89,34 @@ def _send_sync(rec: dict) -> None:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT, context=ctx) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"ingest API returned {resp.status}")
-        _log_locally("INFO", "ingest_ok")
+        # NOTE: this bundled copy intentionally diverges here from
+        # mitmproxy/ingest_client.py (the production capture code this file
+        # was originally packaged as a byte-identical copy of). install.ps1's
+        # Invoke-Verification has no DB/SSH/remote access by design (see
+        # docs/superpowers/specs/2026-07-13-endpoint-deployment-design.md,
+        # "Verification"), so it can only confirm success from this local log
+        # file. But local mode captures EVERY claude.exe process on the
+        # machine, not just the one spawned for verification -- so a plain
+        # "an ingest_ok line appeared" check can false-PASS on unrelated
+        # concurrent Claude Code traffic. To let the caller confirm it saw
+        # its *own* request, embed a size-capped snippet of the outgoing
+        # body in the log line so a nonce placed in a single-turn "claude -p"
+        # verification prompt can be grepped for. Capped at 2KB: spot-checked
+        # against real captured /v1/messages traffic in this repo's own
+        # data/mitm-local-capture.jsonl -- the request JSON's "messages" key
+        # (addon.py serializes ts/request/headers/body in that order, and the
+        # Anthropic API body itself puts "messages" before the much larger
+        # "system" field) consistently starts around byte ~1400-1450 of the
+        # fully serialized record, before any of the multi-KB/multi-MB system
+        # prompt or tool defs. For a single-turn "claude -p" call (no prior
+        # conversation history) the prompt text is the entire messages[0]
+        # content and immediately follows, so 2KB leaves a comfortable margin
+        # past that offset. Small enough to not meaningfully bloat the
+        # rotating log's long-term capacity (50MB x 5 backups) for ordinary
+        # production requests, which this snippet is NOT captured for in the
+        # unmodified production ingest_client.py.
+        body_snippet = body[:2048].decode("utf-8", errors="replace")
+        _log_locally("INFO", "ingest_ok", body_snippet)
     except Exception as exc:
         _write_jsonl_fallback(rec)
         _log_locally("ERROR", "ingest_failed", str(exc))

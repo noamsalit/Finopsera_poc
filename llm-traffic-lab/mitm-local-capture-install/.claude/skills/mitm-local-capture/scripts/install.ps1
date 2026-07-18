@@ -143,6 +143,23 @@ function Register-Persistence {
     }
 }
 function Invoke-Verification {
+    # Registering the Scheduled Task (Register-Persistence) does not start it --
+    # it only fires on future logons. Without this, nothing is actually
+    # intercepting traffic yet, so the "claude -p" call below has nothing to be
+    # caught by and this function can never pass on a fresh install. Checked
+    # here, at the top, so it's self-sufficient regardless of which of main's
+    # three call sites (elevated re-launch, skip-to-verify on a healthy
+    # install, or fresh-install fallthrough) invokes it.
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if (-not $task) {
+        throw "Scheduled Task '$TaskName' not found -- it must be registered before verification can run."
+    }
+    if ($task.State -ne "Running") {
+        Write-Host "Scheduled Task '$TaskName' is registered but not running (state: $($task.State)) -- starting it..."
+        Start-ScheduledTask -TaskName $TaskName
+        Start-Sleep -Seconds 3
+    }
+
     Write-Host "Spawning a fresh 'claude -p' process to verify end-to-end capture..."
     $env:NODE_EXTRA_CA_CERTS = $MitmCaCert
     $env:SSL_CERT_FILE = $MitmCaCert
@@ -150,7 +167,15 @@ function Invoke-Verification {
     $before = 0
     if (Test-Path $logPath) { $before = (Get-Content $logPath).Count }
 
-    & claude -p "mitm verify test" | Out-Null
+    # This install's mitmdump runs unscoped to session (--mode
+    # local:Claude,claude.exe captures EVERY claude.exe process on the
+    # machine), so a plain "any new ingest_ok line" check can false-PASS on
+    # unrelated concurrent Claude Code activity. Embedding a nonce in the
+    # verification prompt and requiring it to appear in the matched log line
+    # (see ingest_client.py's ingest_ok body snippet) scopes the check to
+    # this specific verification call.
+    $nonce = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+    & claude -p "mitm verify test $nonce" | Out-Null
 
     $deadline = (Get-Date).AddSeconds(20)
     $result = $null
@@ -159,7 +184,7 @@ function Invoke-Verification {
             $newLines = Get-Content $logPath | Select-Object -Skip $before
             foreach ($line in $newLines) {
                 $entry = $line | ConvertFrom-Json
-                if ($entry.event -eq "ingest_ok") { $result = $entry; break }
+                if ($entry.event -eq "ingest_ok" -and $entry.message -like "*$nonce*") { $result = $entry; break }
             }
         }
         if ($result) { break }
@@ -167,9 +192,9 @@ function Invoke-Verification {
     }
 
     if ($result) {
-        Write-Host "PASS: capture verified, event=$($result.event)"
+        Write-Host "PASS: capture verified, event=$($result.event), nonce=$nonce"
     } else {
-        throw "FAIL: no ingest_ok entry appeared in $logPath within 20s of the verification request. Check that the Scheduled Task started (Get-ScheduledTaskInfo -TaskName '$TaskName') and check $logPath for ingest_failed entries showing the real reason."
+        throw "FAIL: no ingest_ok entry containing nonce '$nonce' appeared in $logPath within 20s of the verification request. Check that the Scheduled Task started (Get-ScheduledTaskInfo -TaskName '$TaskName') and check $logPath for ingest_failed entries showing the real reason."
     }
 }
 

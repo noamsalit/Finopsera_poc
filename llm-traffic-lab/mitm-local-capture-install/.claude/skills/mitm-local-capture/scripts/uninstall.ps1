@@ -14,6 +14,13 @@ $failures = @()
 
 Write-Host "Unregistering Scheduled Task '$TaskName'..."
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+    # If mitmdump is currently running (started via this task), it holds a
+    # lock on its own log file inside $InstallDir, which would otherwise make
+    # the final Remove-Item below fail. Stopping the task first releases that
+    # lock. Not itself a failure point -- swallow errors if the task isn't
+    # actually running or something else goes wrong; the point is just to
+    # free the file lock if a capture process happens to be active.
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     try {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
     } catch {
