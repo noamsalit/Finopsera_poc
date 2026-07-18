@@ -1,0 +1,199 @@
+# .claude/skills/mitm-local-capture/scripts/install.ps1
+# Installs the mitm-local-capture skill: copies itself to
+# ~/.claude/skills/mitm-local-capture, sets up a Python venv, trusts the
+# mitm CA, writes local config from install-config.env, registers a
+# Scheduled Task for reboot-persistent capture, and verifies with a real
+# round-trip. Idempotent -- re-running on an already-healthy install skips
+# straight to verification. See
+# docs/superpowers/specs/2026-07-13-endpoint-deployment-design.md.
+
+param(
+    [switch]$SkipToTaskRegistration  # internal: used when this script re-launches itself elevated
+)
+
+$ErrorActionPreference = "Stop"
+$ScriptPath = $PSCommandPath
+
+$BundleRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))  # .../mitm-local-capture-install
+$SkillSourceDir = Join-Path $BundleRoot ".claude\skills\mitm-local-capture"
+$InstallDir = Join-Path $env:USERPROFILE ".claude\skills\mitm-local-capture"
+$TaskName = "MitmLocalCapture"
+$MitmCaCert = Join-Path $env:USERPROFILE ".mitmproxy\mitmproxy-ca-cert.pem"
+
+function Test-HealthyInstall {
+    $venvOk = Test-Path (Join-Path $InstallDir "mitmproxy\.venv\Scripts\mitmdump.exe")
+    $configOk = Test-Path (Join-Path $InstallDir ".mitm-lab\connection.env")
+    $taskOk = $null -ne (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
+    return $venvOk -and $configOk -and $taskOk
+}
+
+function Install-Dependencies {
+    Write-Host "Checking for Python 3..."
+    $pythonOk = $false
+    try {
+        $ver = & python --version 2>&1
+        if ($ver -match "Python 3\.") { $pythonOk = $true }
+    } catch {}
+    if (-not $pythonOk) {
+        Write-Host "Python 3 not found -- installing via winget..."
+        winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements
+        Write-Host "Python installed. You may need to restart this terminal for PATH changes to take effect."
+    } else {
+        Write-Host "Python 3 found: $ver"
+    }
+
+    Write-Host "Creating venv at $InstallDir\mitmproxy\.venv ..."
+    New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "mitmproxy") | Out-Null
+    python -m venv (Join-Path $InstallDir "mitmproxy\.venv")
+    & (Join-Path $InstallDir "mitmproxy\.venv\Scripts\pip.exe") install -r (Join-Path $InstallDir "mitmproxy\requirements.txt")
+}
+function Install-Trust {
+    $mitmdump = Join-Path $InstallDir "mitmproxy\.venv\Scripts\mitmdump.exe"
+    if (-not (Test-Path $MitmCaCert)) {
+        Write-Host "Bootstrapping the mitm CA (one quick mitmdump run)..."
+        Start-Process -FilePath $mitmdump -ArgumentList "--mode", "local:nonexistent-bootstrap-process" -NoNewWindow -PassThru | ForEach-Object {
+            Start-Sleep -Seconds 3
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not (Test-Path $MitmCaCert)) {
+        throw "mitm CA cert not found at $MitmCaCert after bootstrap -- local mode may not have started. Check for a UAC prompt (WinDivert driver) that needs approval, then re-run this script."
+    }
+
+    $caThumbprint = (Get-PfxCertificate -FilePath $MitmCaCert).Thumbprint
+    $alreadyTrusted = Get-ChildItem Cert:\CurrentUser\Root | Where-Object { $_.Thumbprint -eq $caThumbprint }
+    if (-not $alreadyTrusted) {
+        Write-Host "Installing mitm CA into the Windows trust store..."
+        Import-Certificate -FilePath $MitmCaCert -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+    } else {
+        Write-Host "mitm CA already trusted -- skipping."
+    }
+
+    [System.Environment]::SetEnvironmentVariable("NODE_EXTRA_CA_CERTS", $MitmCaCert, "User")
+    [System.Environment]::SetEnvironmentVariable("SSL_CERT_FILE", $MitmCaCert, "User")
+}
+function Write-LocalConfig {
+    $configDir = Join-Path $InstallDir ".mitm-lab"
+    New-Item -ItemType Directory -Force -Path $configDir | Out-Null
+    $configPath = Join-Path $configDir "connection.env"
+
+    $adminConfig = Get-Content (Join-Path $BundleRoot "install-config.env") -Raw
+    $hostMatch = [regex]::Match($adminConfig, '(?m)^INGEST_HOST=(.+)$')
+    $portMatch = [regex]::Match($adminConfig, '(?m)^INGEST_PORT=(.+)$')
+    $tokenMatch = [regex]::Match($adminConfig, '(?m)^INGEST_TOKEN=(.+)$')
+    if (-not ($hostMatch.Success -and $portMatch.Success -and $tokenMatch.Success)) {
+        throw "install-config.env at $BundleRoot is missing INGEST_HOST, INGEST_PORT, or INGEST_TOKEN."
+    }
+    $ingestHost = $hostMatch.Groups[1].Value.Trim()
+    $ingestPort = $portMatch.Groups[1].Value.Trim()
+    $ingestToken = $tokenMatch.Groups[1].Value.Trim()
+
+    $certDest = Join-Path $InstallDir "ingest-api-cert.pem"
+    Copy-Item (Join-Path $BundleRoot "ingest-api-cert.pem") $certDest -Force
+
+    @"
+INGEST_URL=https://${ingestHost}:${ingestPort}/ingest
+INGEST_TOKEN=$ingestToken
+INGEST_API_CERT=$certDest
+"@ | Set-Content -Path $configPath -Encoding ascii
+    Write-Host "Wrote $configPath"
+}
+
+function Write-StartScript {
+    $startScriptPath = Join-Path $InstallDir "start-capture.ps1"
+    @'
+$ErrorActionPreference = "Stop"
+$installDir = $PSScriptRoot
+Get-Content (Join-Path $installDir ".mitm-lab\connection.env") | ForEach-Object {
+    if ($_ -match "^([^=]+)=(.*)$") {
+        Set-Item -Path ("env:" + $Matches[1]) -Value $Matches[2]
+    }
+}
+Set-Location $installDir
+& (Join-Path $installDir "mitmproxy\.venv\Scripts\mitmdump.exe") --mode "local:Claude,claude.exe" -s (Join-Path $installDir "mitmproxy\addon.py")
+'@ | Set-Content -Path $startScriptPath -Encoding ascii
+    Write-Host "Wrote $startScriptPath"
+}
+function Register-Persistence {
+    $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($existing) {
+        Write-Host "Scheduled Task '$TaskName' already registered -- skipping."
+        return
+    }
+
+    $startScript = Join-Path $InstallDir "start-capture.ps1"
+    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -File `"$startScript`""
+    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive
+
+    try {
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal | Out-Null
+        Write-Host "Registered Scheduled Task '$TaskName' (AtLogOn, highest privileges, auto-restart)."
+    } catch {
+        if ($_.Exception.Message -match "Access is denied") {
+            Write-Host "Registering the Scheduled Task needs admin rights -- relaunching elevated (approve the UAC prompt)..."
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$ScriptPath`"", "-SkipToTaskRegistration"
+            if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+                throw "Scheduled Task registration did not complete after elevation. Re-run this script."
+            }
+        } else {
+            throw
+        }
+    }
+}
+function Invoke-Verification {
+    Write-Host "Spawning a fresh 'claude -p' process to verify end-to-end capture..."
+    $env:NODE_EXTRA_CA_CERTS = $MitmCaCert
+    $env:SSL_CERT_FILE = $MitmCaCert
+    $logPath = Join-Path $InstallDir "data\mitm-ingest-client.log"
+    $before = 0
+    if (Test-Path $logPath) { $before = (Get-Content $logPath).Count }
+
+    & claude -p "mitm verify test" | Out-Null
+
+    $deadline = (Get-Date).AddSeconds(20)
+    $result = $null
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path $logPath) {
+            $newLines = Get-Content $logPath | Select-Object -Skip $before
+            foreach ($line in $newLines) {
+                $entry = $line | ConvertFrom-Json
+                if ($entry.event -eq "ingest_ok") { $result = $entry; break }
+            }
+        }
+        if ($result) { break }
+        Start-Sleep -Seconds 2
+    }
+
+    if ($result) {
+        Write-Host "PASS: capture verified, event=$($result.event)"
+    } else {
+        throw "FAIL: no ingest_ok entry appeared in $logPath within 20s of the verification request. Check that the Scheduled Task started (Get-ScheduledTaskInfo -TaskName '$TaskName') and check $logPath for ingest_failed entries showing the real reason."
+    }
+}
+
+function main {
+    if ($SkipToTaskRegistration) {
+        Register-Persistence
+        Invoke-Verification
+        return
+    }
+    if (Test-HealthyInstall) {
+        Write-Host "Existing healthy install detected at $InstallDir -- skipping to verification."
+        Invoke-Verification
+        return
+    }
+    Write-Host "Copying skill to $InstallDir ..."
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    Copy-Item -Path (Join-Path $SkillSourceDir "*") -Destination $InstallDir -Recurse -Force
+
+    Install-Dependencies
+    Install-Trust
+    Write-LocalConfig
+    Write-StartScript
+    Register-Persistence
+    Invoke-Verification
+}
+
+main
