@@ -14,9 +14,15 @@ content already stored in earlier rows of the same session — only 305
 bytes were genuinely new. This design replaces that verbatim-per-turn
 storage with real, comparison-based deduplication, changing the live
 ingest write path itself (not a downstream batch job), so the win applies
-going forward from cutover. It directly unblocks `plan.md` item #7 (the
-Orchestrator), which needs to read session state efficiently rather than
-re-parsing redundant history on every turn.
+going forward from cutover. It also makes `plan.md` item #7 (the
+Orchestrator)'s future DB reads cheaper — not a hard dependency (the
+Orchestrator is deferred and would read DB state generically either way),
+but useful motivation, not a load-bearing claim.
+
+**Scope note:** this is a prototype/POC. Correctness and never-silently-
+losing-data are hard requirements throughout this design; CPU/memory cost
+on the write path is explicitly not a concern for this pass (see the
+accepted tradeoff at the end of Edge Cases).
 
 This design's field-level scope (what to keep, trim, or drop) was
 established through a full field-by-field review of a 15-session sample,
@@ -51,19 +57,32 @@ sessions                         (existing table, unchanged)
 
 raw_data                         (existing table, slimmed down)
   id, dedupe_key, account_user, session_id, captured_at, request_id, path
-  -- NEW columns replacing the old verbatim `data` jsonb:
+  data              jsonb null  -- EXISTING column, made nullable. Old rows keep
+                               their verbatim capture untouched (forward-only,
+                               no backfill). New rows leave this null and use
+                               the columns below instead.
+  -- NEW columns:
   request_meta      jsonb   -- KEEP/NICE scalars: model, max_tokens, stream,
                                output_config.effort, context_management.edits,
                                diagnostics.previous_message_id, retry_count,
                                content_length, host, etc.
-  response_meta     jsonb   -- status, usage (input/output/cache_read/
-                               cache_creation/thinking tokens), stop_reason,
-                               response message id, response model,
-                               diagnostics.cache_miss_reason,
-                               context_management.applied_edits
+  response_meta     jsonb   -- status, stop_reason, response message id,
+                               response model, diagnostics.cache_miss_reason,
+                               context_management.applied_edits (usage moves
+                               to token_counters below, not kept here)
   history_upto_pos  int     -- last session_messages.position included in
                                this turn's request
   response_msg_pos  int     -- position assigned to this turn's own response
+  dedup_complete    boolean default false  -- set true only after steps 4-7
+                               (below) all complete; see Idempotency note
+
+token_counters                    (EXISTING table, already in attribution/sql/001_schema.sql,
+                                    currently unpopulated by the live ingest path — this design
+                                    finally wires it up instead of adding new typed columns)
+  raw_id (unique), session_id, model, stop_reason, message_id,
+  input_tokens, output_tokens, thinking_tokens,
+  cache_read_tokens, cache_creation_tokens
+  -- populated at step 8 from response usage data, one row per turn
 
 session_system_chunks            (NEW — per-session value history, system[] slots)
   id, session_id, chunk_slot (int, position in the system[] array),
@@ -79,9 +98,14 @@ session_tool_versions            (NEW — per-session value history, tools[] by 
 
 raw_data_system_refs              (NEW — which chunk-version was active, per turn/slot)
   raw_id, chunk_slot, content_hash    primary key (raw_id, chunk_slot)
+  foreign key (session_id, chunk_slot, content_hash) references session_system_chunks
+    -- belt-and-suspenders: correct savepoint scoping (see Ingest algorithm)
+    -- already prevents a ref outliving its value row; this FK is a second,
+    -- free guarantee of the same thing
 
 raw_data_tool_refs                (NEW — which tool version was active, per turn/tool)
   raw_id, tool_name, content_hash    primary key (raw_id, tool_name)
+  foreign key (session_id, tool_name, content_hash) references session_tool_versions
 
 session_messages                  (NEW — append-only log, one row per unique message)
   id, session_id, position (0-based, strictly increasing), role,
@@ -120,9 +144,23 @@ Per incoming captured record, in `ingest-api/store.py`:
 2. **Resolve `session_id`** (from the session header, as today). If
    absent, see Edge Cases.
 3. **Insert the `raw_data` row first** (idempotent on `dedupe_key`, as
-   today) to get a `raw_id`. If this is a re-delivery of an
-   already-processed `dedupe_key`, skip everything below — already done.
-4. **System chunks:** for each `system[i]`, hash it (after content-shape
+   today) to get a `raw_id`. If this is a re-delivery of a `dedupe_key`
+   whose row already has `dedup_complete = true`, skip everything below —
+   genuinely already done. If the row exists but `dedup_complete = false`
+   (a prior attempt partially failed, see Fault isolation below), **do
+   not skip** — re-drive steps 5-9 against the existing `raw_id`. This is
+   safe: steps 5-7's target tables are unique-constrained, so re-running
+   an already-completed step is a no-op, and it correctly repairs a step
+   that previously failed.
+4. **Acquire a per-session lock** (`pg_advisory_xact_lock(hashtext(session_id))`)
+   before touching any session-scoped state (steps 5-7). Concurrent turns
+   on the same session are a real, previously-observed failure mode in
+   this codebase (see `store.py`'s connection-wedge history) — this
+   serializes the read-modify-write on `history_upto_pos`/
+   `session_messages` positions per session, so two concurrent turns
+   can't compute the same "next position." Held for the remainder of
+   this transaction (released automatically at commit/rollback).
+5. **System chunks:** for each `system[i]`, hash it (after content-shape
    normalization, see Edge Cases). Hashing throughout this design is
    SHA-256 over the canonical form of the value (keys sorted, no
    incidental whitespace differences) — deterministic across runs, and
@@ -131,22 +169,34 @@ Per incoming captured record, in `ingest-api/store.py`:
    `session_system_chunks`, reference it. If not, insert a new value row
    (`first_seen_raw_id` = this turn). Either way, insert a
    `raw_data_system_refs` row recording which hash was active this turn.
-5. **Tools:** same pattern, keyed by `tool_name` (not array position —
+6. **Tools:** same pattern, keyed by `tool_name` (not array position —
    see Edge Cases on why).
-6. **Messages:** try the `diagnostics.previous_message_id` fast path
+7. **Messages:** try the `diagnostics.previous_message_id` fast path
    first — if it matches the last known message for this session,
    everything before it is already stored, just append what's new. If
    absent or it doesn't match, fall back to content-hash longest-common-
    prefix comparison against `session_messages`, appending whatever's
    beyond the match point.
-7. **Append the response** itself as the next message
+8. **Append the response** itself as the next message
    (`role=assistant`, `position = history_upto_pos + 1`) — using the
    response as the source of truth for that message's content, not
    waiting for a hypothetical next turn to "confirm" it via resent history.
-8. **Finalize** the `raw_data` row (`request_meta`, `response_meta`,
-   `history_upto_pos`, `response_msg_pos`). Steps 4-7 are each
-   independently fault-tolerant (own try/except, logs and continues) so a
-   failure in one never blocks the others or the row itself.
+9. **Finalize:** update the `raw_data` row (`request_meta`,
+   `response_meta`, `history_upto_pos`, `response_msg_pos`), insert the
+   `token_counters` row from the response's `usage` data, then set
+   `dedup_complete = true`.
+
+**Fault isolation:** steps 5-9 each run inside their own `SAVEPOINT`
+(psycopg3: a nested `with conn.transaction():` block, which maps to a
+`SAVEPOINT` when already inside an outer transaction). This is the
+mechanism the "logs and continues" fault model actually depends on — a
+single Postgres transaction aborts entirely on the first unhandled error
+from any statement, so without per-step savepoints, a failure in step 5
+would silently fail every step after it too, the opposite of the intended
+behavior. Within each step, writes that must succeed or fail together
+(e.g. a chunk's value-row insert-or-lookup, then its ref-row insert) stay
+inside that same savepoint, in that order — value first, ref second —
+so a value-row failure rolls back before the ref is ever written.
 
 ## Validation and error handling
 
@@ -166,16 +216,19 @@ Per incoming captured record, in `ingest-api/store.py`:
   the KEEP-tier fields specifically and logs (via the existing `logs`
   table / `log_event()` helper) any that are `None`, at **WARNING**
   severity generally, or **ERROR** for `Usage` specifically (the single
-  most cost-critical field in the schema). Missing NICE-tier fields log
+  most cost-critical field in the schema — it lands in `token_counters`,
+  not `response_meta`, see Data Model). Missing NICE-tier fields log
   at **INFO** or not at all.
 - **A turn always gets a row, full stop** — regardless of how degraded
   the parse was. Every field across `request_meta`/`response_meta`/
-  system-refs/tool-refs/message-position is independently
-  nullable-tolerant; if nothing about a turn's system/tools/messages
-  could be determined, the corresponding ref rows are simply absent for
-  that turn rather than blocking the insert. Even a genuinely
-  unparseable payload gets a minimal stub row (whatever identity
-  fragments could be salvaged) plus a **CRITICAL** log entry. The only
+  `token_counters`/system-refs/tool-refs/message-position is
+  independently nullable-tolerant; if nothing about a turn's
+  system/tools/messages could be determined, the corresponding ref rows
+  are simply absent for that turn rather than blocking the insert. Even
+  a genuinely unparseable payload gets a minimal stub row (whatever
+  identity fragments could be salvaged) plus a **CRITICAL** log entry —
+  and, per the fault-isolation model above, `dedup_complete` stays
+  `false` on that row so a later redelivery can repair it. The only
   thing that can actually prevent a write is a real infrastructure
   failure (can't reach Postgres) — already handled by the existing
   retry-then-raise logic in `ingest()`, unchanged by this design.
@@ -233,6 +286,16 @@ Per incoming captured record, in `ingest-api/store.py`:
   chunk reordering (not just content change) ever turns out to happen,
   position-based identity would misfire as false "new version" noise.
   Flagged as a known limitation to monitor, not solved now.
+- **Accepted tradeoff — write-path CPU on the fallback path:** when
+  `previous_message_id` is absent (~1/3 of sampled turns), the
+  longest-common-prefix fallback re-hashes the resent history to find
+  the match point, work proportional to full history size, on the live
+  ingest path. For very long sessions this is real added per-turn CPU.
+  Explicitly accepted for this POC — CPU/memory cost is not a design
+  constraint here (see Goal). Not fixing now; a cheap mitigation exists
+  if it ever matters (cache the last known message hash/position on
+  `sessions` so the common "all but the last 1-2 already match" case
+  doesn't require hashing the full history) but is deliberately deferred.
 
 ## Testing
 
@@ -251,6 +314,28 @@ captured session data.
   `previous_message_id` matches; fallback correctly finds the longest
   common prefix; a prefix that stops short of the full stored history is
   flagged as divergence, not silently merged.
+- **Round-trip: reconstruction matches what the client resends.** Step 8
+  reconstructs a turn's response from SSE deltas and stores it as the
+  canonical message; the next turn resends that same message as history.
+  Assert these hash-match (after content-shape normalization) for a real
+  multi-turn session — this is the linchpin of the whole append-only
+  model, and failing silently here would misclassify normal turns as
+  divergence. (Manually verified once already during design review:
+  turn 1's reconstructed response exact-matched how turn 2 resent it, for
+  session `e3a95486` — this test makes that a permanent, systematic check
+  rather than a one-off spot-check.)
+- **Fault isolation and repair:** force a failure inside one savepoint
+  step (e.g. a malformed tool definition) and assert the other steps
+  still commit, the row is written with `dedup_complete = false`, and a
+  redelivery of the same `dedupe_key` repairs the missing step without
+  duplicating the steps that already succeeded.
+- **Concurrency:** fire two ingest calls for the same `session_id`
+  concurrently (both appending a new message) and assert both complete
+  without a unique-constraint failure surfacing to the caller, both
+  positions land distinctly, and no message is silently dropped —
+  exercising the per-session advisory lock. This codebase has a
+  documented production incident from exactly this kind of concurrent
+  same-session traffic; there was previously no test for it.
 - **Integration — replay a real captured session** (`e3a95486` turns
   1/2/5) through the full ingest path: `session_system_chunks`/
   `session_tool_versions` end up with one row each despite multiple
@@ -315,8 +400,9 @@ all CDN/transport headers.
 
 **`response.sse_events`/`response.body`:** KEEP message `id`, `model`,
 final reconstructed `content` (per the messages dispositions above),
-`stop_reason`, `usage` (the single most important field in the schema),
-`diagnostics.cache_miss_reason`. NICE `context_management.applied_edits`.
+`stop_reason`, `usage` (the single most important field in the schema —
+lands in `token_counters`, typed columns, not buried in `response_meta`
+jsonb), `diagnostics.cache_miss_reason`. NICE `context_management.applied_edits`.
 DROP static placeholders and raw streaming-reconstruction plumbing
 (`content_block_start`/`_delta`/`_stop`, `ping`, `message_stop`) once
 reconstructed into final content.
