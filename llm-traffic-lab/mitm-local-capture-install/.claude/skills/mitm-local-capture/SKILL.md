@@ -8,8 +8,11 @@ description: Install, repair, or uninstall local Claude traffic capture (mitm in
 Captures this machine's Claude Code / Claude Desktop API traffic via local
 OS-level interception (mitmproxy `--mode local`) and ships it to a shared
 ingest API over HTTPS. See `mitmproxy/addon.py` and `mitmproxy/ingest_client.py`
-in this skill for the capture logic itself — both are unmodified copies of
-the project's proven capture code.
+in this skill for the capture logic itself — `addon.py` is an unmodified
+copy of the project's proven capture code; `ingest_client.py` has one small,
+intentional addition on top of that (a marker-triggered local log snippet,
+used only by this skill's own install verification, gated so it never
+affects ordinary production captures).
 
 ## Install
 
@@ -26,9 +29,23 @@ exact next step (e.g. "approve the UAC prompt", "approve the Network
 Extension in System Settings").
 
 **Windows**: expect one UAC prompt (WinDivert driver access) the first
-time capture starts. Click "Yes" once.
+time capture starts. Click "Yes" once. This is a genuine Windows
+requirement, not something this skill can avoid — always tell the user to
+expect it before running the script, so it isn't a surprise.
 **macOS**: expect a System Settings -> Network approval prompt for a
 Network Extension the first time capture starts.
+
+**While the install/uninstall script is running**: these scripts include
+steps that can take a while with no output (dependency installs, and
+especially the verification step's `claude -p` round-trip, which has no
+fixed duration and can take well over a minute on a busy machine). Don't
+just wait silently on a single long tool call — check in on progress
+roughly every 30 seconds (e.g. confirm the script's process and any
+relevant subprocess are still alive and making progress, not stuck) and
+say something to the user if a step is taking unusually long, rather than
+leaving them looking at an apparently frozen screen. If something looks
+genuinely hung well past what a step should reasonably take, say so and
+investigate rather than continuing to wait indefinitely.
 
 ## Repair
 

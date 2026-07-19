@@ -133,7 +133,15 @@ function Register-Persistence {
     } catch {
         if ($_.Exception.Message -match "Access is denied") {
             Write-Host "Registering the Scheduled Task needs admin rights -- relaunching elevated (approve the UAC prompt)..."
-            Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$ScriptPath`"", "-SkipToTaskRegistration"
+            # -WindowStyle Hidden: the elevated child now does ONLY registration
+            # (see -SkipToTaskRegistration in main, below), which is sub-second --
+            # there's no reason for a visible console window, just the UAC prompt
+            # itself (kept, that part is unavoidable and expected). Verification
+            # used to run inside this elevated child too, which is what produced
+            # the confusing "random terminal window doing stuff" experience, and
+            # turned out to hang indefinitely in testing -- moved to the parent's
+            # own (already-working, non-elevated) context instead.
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$ScriptPath`"", "-SkipToTaskRegistration"
             if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
                 throw "Scheduled Task registration did not complete after elevation. Re-run this script."
             }
@@ -184,7 +192,24 @@ function Invoke-Verification {
     # verification -- the nonce appended after it is what distinguishes this
     # run from a stale marker-containing line left over from a previous one.
     $nonce = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
-    & claude -p "mitm-local-capture-verify-marker: $nonce" | Out-Null
+
+    # "claude -p" itself has no built-in timeout -- on a busy machine (many
+    # concurrent Claude Code processes competing for resources) it can take
+    # well over a minute, and without a bound here a slow/wedged call would
+    # hang this whole script indefinitely. Run it as a background job so it
+    # can be bounded; 90s is generous enough for real-world slowness but
+    # still fails the install with a clear reason instead of hanging forever.
+    $claudeJob = Start-Job -ScriptBlock {
+        param($nonce)
+        & claude -p "mitm-local-capture-verify-marker: $nonce" | Out-Null
+    } -ArgumentList $nonce
+    $claudeCompleted = Wait-Job -Job $claudeJob -Timeout 90
+    if (-not $claudeCompleted) {
+        Stop-Job -Job $claudeJob -ErrorAction SilentlyContinue
+        Remove-Job -Job $claudeJob -Force -ErrorAction SilentlyContinue
+        throw "FAIL: 'claude -p' verification call did not complete within 90s. This may mean 'claude' isn't on PATH, the machine is severely overloaded, or the call is genuinely stuck -- check Task Manager for a hung claude/node process."
+    }
+    Remove-Job -Job $claudeJob -Force -ErrorAction SilentlyContinue
 
     $deadline = (Get-Date).AddSeconds(20)
     $result = $null
@@ -209,8 +234,12 @@ function Invoke-Verification {
 
 function main {
     if ($SkipToTaskRegistration) {
+        # Registration only -- this runs inside the elevated relaunch (see
+        # Register-Persistence's catch block). Verification does NOT need
+        # admin rights and does not belong here; it runs once, in the
+        # parent's normal (non-elevated) context, after this elevated child
+        # exits and Register-Persistence returns below.
         Register-Persistence
-        Invoke-Verification
         return
     }
     if (Test-HealthyInstall) {

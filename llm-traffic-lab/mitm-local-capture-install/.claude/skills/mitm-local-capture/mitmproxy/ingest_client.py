@@ -107,34 +107,45 @@ def _send_sync(rec: dict) -> None:
         # machine, not just the one spawned for verification -- so a plain
         # "an ingest_ok line appeared" check can false-PASS on unrelated
         # concurrent Claude Code traffic. To let the caller confirm it saw
-        # its *own* request, embed a size-capped snippet of the outgoing
-        # body in the log line so a nonce placed in a single-turn "claude -p"
-        # verification prompt can be grepped for. Capped at 2KB: spot-checked
-        # against real captured /v1/messages traffic in this repo's own
-        # data/mitm-local-capture.jsonl -- the request JSON's "messages" key
-        # (addon.py serializes ts/request/headers/body in that order, and the
-        # Anthropic API body itself puts "messages" before the much larger
-        # "system" field) consistently starts around byte ~1400-1450 of the
-        # fully serialized record, before any of the multi-KB/multi-MB system
-        # prompt or tool defs. For a single-turn "claude -p" call (no prior
-        # conversation history) the prompt text is the entire messages[0]
-        # content and immediately follows, so 2KB leaves a comfortable margin
-        # past that offset.
+        # its *own* request, embed a snippet of the outgoing body in the log
+        # line so a nonce placed in the "claude -p" verification prompt can
+        # be grepped for.
+        #
+        # The snippet is a window AROUND the marker's actual byte offset in
+        # `body`, not a blind prefix from byte 0. An earlier version of this
+        # fix used `body[:2048]`, on the assumption that a single-turn
+        # "claude -p" call's prompt text would land within the first ~1.5KB
+        # (true for the fixture data it was checked against). Live testing
+        # proved that assumption wrong: Claude Code's auto-memory feature
+        # injects a "<system-reminder>" block (MEMORY.md contents) ahead of
+        # the user's actual prompt text for EVERY call, including single-turn
+        # "-p" invocations -- confirmed against a real captured record where
+        # this preamble alone ran past 100KB, pushing the marker far beyond
+        # any fixed prefix cap and silently breaking verification (the
+        # request WAS captured and shipped correctly; only the local snippet
+        # used to confirm it locally was wrong). Searching for the marker's
+        # real position and windowing around it is correct regardless of how
+        # much preamble precedes it.
         #
         # This snippet must NOT be logged for ordinary production requests --
-        # doing so unconditionally would permanently retain up to 2KB of real
-        # prompt/message content in this plaintext rotating log (up to 250MB
-        # across the 5x50MB backups) for every captured request on an
-        # installed machine, which is a real increase in local at-rest
-        # exposure this fix never intended to cause. So it's gated on
-        # VERIFICATION_MARKER, which must match, character-for-character, the
-        # prefix install.ps1's Invoke-Verification embeds in its "claude -p"
-        # verification prompt. Ordinary user prompts essentially never
-        # contain this marker by coincidence, so this keeps normal production
-        # ingest_ok lines identical to pre-901128e (empty message) while
-        # still letting Invoke-Verification reliably grep its own nonce.
-        if VERIFICATION_MARKER.encode("utf-8") in body:
-            body_snippet = body[:2048].decode("utf-8", errors="replace")
+        # doing so unconditionally would permanently retain real prompt
+        # content in this plaintext rotating log (up to 250MB across the
+        # 5x50MB backups) for every captured request on an installed
+        # machine, which is a real increase in local at-rest exposure this
+        # fix never intended to cause. So it's gated on VERIFICATION_MARKER,
+        # which must match, character-for-character, the prefix install.ps1's
+        # Invoke-Verification embeds in its "claude -p" verification prompt.
+        # Ordinary user prompts essentially never contain this marker by
+        # coincidence, so this keeps normal production ingest_ok lines
+        # identical to pre-901128e (empty message) while still letting
+        # Invoke-Verification reliably grep its own nonce, no matter how
+        # much unrelated content precedes it in the body.
+        marker_bytes = VERIFICATION_MARKER.encode("utf-8")
+        marker_idx = body.find(marker_bytes)
+        if marker_idx != -1:
+            window_start = max(0, marker_idx - 50)
+            window_end = min(len(body), marker_idx + 300)
+            body_snippet = body[window_start:window_end].decode("utf-8", errors="replace")
             _log_locally("INFO", "ingest_ok", body_snippet)
         else:
             _log_locally("INFO", "ingest_ok")
