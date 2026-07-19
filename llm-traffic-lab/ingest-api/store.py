@@ -1,8 +1,10 @@
 """DB writer for the ingest API. Own copy -- not shared with
 mitmproxy/db.py or attribution/loader (established project convention:
-see attribution/docs/specs/08-mitm-live-ingest.md). Writes only to
-sessions + raw_data (+ logs); token_counters/turn_classification are out
-of scope. See docs/specs/local-mitm-capture-and-ingest-api.md."""
+see attribution/docs/specs/08-mitm-live-ingest.md). Writes to
+sessions + raw_data + the dedup tables (session_system_chunks,
+session_tool_versions, raw_data_system_refs, raw_data_tool_refs,
+session_messages) + token_counters (+ logs). See
+docs/superpowers/specs/2026-07-19-raw-data-dedup-design.md."""
 from __future__ import annotations
 
 import hashlib
@@ -16,19 +18,15 @@ from typing import Optional
 import psycopg
 from psycopg.types.json import Jsonb
 
+import dedup
+import models
+import sse_reconstruct
+
 DEFAULT_DSN = os.environ.get(
     "INGEST_DSN",
     "host=localhost port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3",
 )
 
-# One connection per worker thread, not a single shared module-level
-# connection -- server.py runs on ThreadingHTTPServer, which handles each
-# request on its own thread, and a psycopg connection is not safe for
-# concurrent use from multiple threads at once. A shared connection let
-# two concurrent captures (routine under Desktop's bursty traffic, see
-# addon.py) desync the connection's protocol state, hanging it and every
-# later request that also landed on it -- this is what wedged the
-# deployed server after ~15-27h of normal traffic.
 _local = threading.local()
 
 
@@ -113,22 +111,79 @@ def ensure_session_and_touch(cur, session_id, account_user, captured_at) -> None
     )
 
 
-def insert_raw(cur, rec: dict, meta: dict) -> tuple[int, bool]:
-    """Insert (or no-op update) the raw row. Returns (id, inserted) where
-    `inserted` is True only for a genuinely new row (xmax = 0 trick)."""
+def insert_raw_shell(cur, meta: dict, request_meta: dict, response_meta: dict) -> tuple[int, bool]:
+    """Insert (or no-op update) the raw row shell -- `data` stays null for
+    new rows (see the dedup design); request_meta/response_meta carry the
+    KEEP/NICE scalars instead. Returns (id, inserted) where `inserted` is
+    True only for a genuinely new row (xmax = 0 trick, same as before)."""
     cur.execute(
         """
         insert into raw_data
-          (dedupe_key, account_user, session_id, captured_at, request_id, path, data)
-        values (%s, %s, %s, %s, %s, %s, %s)
+          (dedupe_key, account_user, session_id, captured_at, request_id, path,
+           request_meta, response_meta)
+        values (%s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (dedupe_key) do update set ingested_at = raw_data.ingested_at
         returning id, (xmax = 0) as inserted
         """,
         (meta["dedupe_key"], meta["account_user"], meta["session_id"],
-         meta["captured_at"], meta["request_id"], meta["path"], Jsonb(rec)),
+         meta["captured_at"], meta["request_id"], meta["path"],
+         Jsonb(request_meta), Jsonb(response_meta)),
     )
     row = cur.fetchone()
     return row[0], row[1]
+
+
+def is_dedup_complete(cur, raw_id: int) -> bool:
+    cur.execute("select dedup_complete from raw_data where id=%s", (raw_id,))
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def finalize_dedup(cur, raw_id: int, session_id: Optional[str], history_upto_pos, response_msg_pos,
+                    ts, model: Optional[str], stop_reason: Optional[str], message_id: Optional[str],
+                    usage: dict) -> None:
+    cur.execute(
+        "update raw_data set history_upto_pos=%s, response_msg_pos=%s, dedup_complete=true where id=%s",
+        (history_upto_pos, response_msg_pos, raw_id),
+    )
+    turn_index = None
+    if session_id:
+        cur.execute("select turn_count from sessions where session_id=%s", (session_id,))
+        row = cur.fetchone()
+        turn_index = row[0] if row else None
+    cur.execute(
+        """
+        insert into token_counters
+          (raw_id, session_id, turn_index, ts, model, stop_reason, message_id,
+           input_tokens, output_tokens, thinking_tokens, cache_read_tokens, cache_creation_tokens)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        on conflict (raw_id) do nothing
+        """,
+        (raw_id, session_id, turn_index, ts, model, stop_reason, message_id,
+         usage.get("input_tokens", 0), usage.get("output_tokens", 0),
+         usage.get("thinking_tokens", 0), usage.get("cache_read_input_tokens", 0),
+         usage.get("cache_creation_input_tokens", 0)),
+    )
+
+
+def insert_inline_fallback(cur, raw_id: int, system_chunks: list, tools: list,
+                            messages: list, response_content: list) -> None:
+    """Used when session-scoped dedup can't apply at all (no session_id
+    to scope it to) or when append_messages detected history divergence
+    for this turn -- per the design's Edge Cases, this turn's content
+    must still be stored somewhere, just without dedup benefit, rather
+    than silently dropped. Writes the turn's full KEEP/NICE-trimmed
+    content into the now-nullable raw_data.data column as one plain
+    JSON blob (this turn only -- not the whole session's history)."""
+    cur.execute(
+        "update raw_data set data=%s where id=%s",
+        (Jsonb({
+            "system_chunks": system_chunks,
+            "tools": tools,
+            "messages": messages,
+            "response_content": response_content,
+        }), raw_id),
+    )
 
 
 def bump_turn_count(cur, session_id: Optional[str]) -> None:
@@ -143,10 +198,7 @@ def bump_turn_count(cur, session_id: Optional[str]) -> None:
 def log_event(level: str, source: str, event: str, message: str = "",
               session_id: Optional[str] = None, raw_id: Optional[int] = None,
               context: Optional[dict] = None, dsn: str = DEFAULT_DSN) -> None:
-    """Best-effort write to the `logs` table. Never raises -- falls back
-    to stdlib logging (captured in the server's own stdout/stderr) if the
-    write itself fails, since there's no client-side fallback file
-    concern here (this process always has the real DB credential)."""
+    """Best-effort write to the `logs` table. Never raises."""
     try:
         conn = get_connection(dsn)
         with conn.cursor() as cur:
@@ -165,11 +217,35 @@ def log_event(level: str, source: str, event: str, message: str = "",
 
 
 def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
-    """Insert one captured record into sessions + raw_data. Raises on
-    failure after one reconnect attempt -- server.py turns that into a
-    500 response, and the client's own JSONL fallback catches it from
-    there. Returns {"session_id", "raw_id", "inserted"} on success."""
+    """Insert one captured record: sessions + raw_data shell + the dedup
+    tables + token_counters. Never lets a shape/schema problem drop the
+    turn -- see docs/superpowers/specs/2026-07-19-raw-data-dedup-design.md
+    ("a turn always gets a row, full stop"). Raises only on a real DB
+    connectivity failure, after one reconnect attempt, same as before."""
     meta = record_meta(rec)
+
+    def _log(severity: str, message: str) -> None:
+        log_event(severity, "ingest_api", "parse_issue", message,
+                  session_id=meta["session_id"], dsn=dsn)
+
+    parsed = models.parse_record(rec, log_fn=_log)
+    reconstructed = sse_reconstruct.reconstruct_response(rec.get("response") or {})
+    # Trim the response content through the SAME ContentBlock model that
+    # request-side messages go through (models.parse_record does this via
+    # trim_content_blocks internally). This is required, not cosmetic: the
+    # next turn resends this exact message as history, already trimmed the
+    # same way -- if we stored it untrimmed here (e.g. keeping `signature`),
+    # the two sides would never hash-match and every turn would look like
+    # divergence. See models.trim_content_blocks's docstring.
+    trimmed_response_content = models.trim_content_blocks(reconstructed.get("content") or [])
+    usage = models.validate_usage(reconstructed.get("usage"), log_fn=_log)
+    response_meta = dict(parsed["response_meta"])
+    response_meta["stop_reason"] = reconstructed.get("stop_reason")
+    response_meta["message_id"] = reconstructed.get("id")
+    response_meta["message_model"] = reconstructed.get("model")
+    response_meta["cache_miss_reason"] = (reconstructed.get("diagnostics") or {}).get("cache_miss_reason") \
+        if isinstance(reconstructed.get("diagnostics"), dict) else None
+
     last_exc: Optional[Exception] = None
     for attempt in (1, 2):
         conn = None
@@ -178,10 +254,62 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
             with conn.cursor() as cur:
                 ensure_session_and_touch(
                     cur, meta["session_id"], meta["account_user"], meta["captured_at"])
-                raw_id, inserted = insert_raw(cur, rec, meta)
-                if inserted and is_message_call(meta["path"], meta["status"]):
-                    bump_turn_count(cur, meta["session_id"])
+                raw_id, inserted = insert_raw_shell(cur, meta, parsed["request_meta"], response_meta)
+                already_complete = (not inserted) and is_dedup_complete(cur, raw_id)
             conn.commit()
+
+            if not already_complete:
+                def _dedup_log(severity: str, message: str) -> None:
+                    log_event(severity, "ingest_api", "dedup_issue", message,
+                              session_id=meta["session_id"], raw_id=raw_id, dsn=dsn)
+
+                if meta["session_id"]:
+                    dedup_result = dedup.run_dedup_for_turn(
+                        conn, meta["session_id"], raw_id,
+                        parsed["system_chunks"], parsed["tools"], parsed["messages"],
+                        trimmed_response_content,
+                        log_fn=_dedup_log,
+                    )
+                    # Per the design's Edge Cases: divergence means the
+                    # session-scoped append-only log couldn't safely
+                    # accept this turn's messages -- it must still be
+                    # stored (inline fallback), never silently dropped.
+                    needs_inline_fallback = dedup_result["divergence_detected"]
+                    if dedup_result["divergence_detected"]:
+                        # The design spec requires this logged "at high
+                        # severity with full context" -- without this,
+                        # divergence is silently invisible in the logs
+                        # table even though the content itself is safely
+                        # preserved via the inline fallback below.
+                        _dedup_log(
+                            "WARNING",
+                            f"history divergence detected for raw_id={raw_id} "
+                            f"session_id={meta['session_id']}; stored inline instead of appended",
+                        )
+                else:
+                    # No session_id at all -- there is no scope to dedupe
+                    # against, so this turn's content can only be stored
+                    # inline. Not an error case, just a different path.
+                    dedup_result = {"history_upto_pos": None, "response_msg_pos": None,
+                                     "divergence_detected": False}
+                    needs_inline_fallback = True
+
+                with conn.cursor() as cur:
+                    if needs_inline_fallback:
+                        insert_inline_fallback(
+                            cur, raw_id, parsed["system_chunks"], parsed["tools"],
+                            parsed["messages"], trimmed_response_content)
+                    if inserted and is_message_call(meta["path"], meta["status"]):
+                        bump_turn_count(cur, meta["session_id"])
+                    finalize_dedup(
+                        cur, raw_id, meta["session_id"],
+                        dedup_result["history_upto_pos"], dedup_result["response_msg_pos"],
+                        meta["captured_at"], parsed["request_meta"].get("model"),
+                        reconstructed.get("stop_reason"), reconstructed.get("id"),
+                        usage,
+                    )
+                conn.commit()
+
             log_event(
                 "INFO", "ingest_api", "ingest_ok",
                 f"attempt {attempt}", session_id=meta["session_id"], raw_id=raw_id,
