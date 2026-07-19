@@ -367,6 +367,22 @@ def test_parse_record_extracts_request_meta():
     assert parsed["response_meta"]["status"] == 200
 
 
+def test_parse_record_header_lookup_is_case_insensitive():
+    # Real captured headers vary in casing across the same field (e.g.
+    # X-Stainless-Retry-Count vs x-stainless-retry-count) -- a
+    # case-sensitive .get() would silently return None on real data.
+    rec = {
+        "request": {
+            "headers": {"x-stainless-retry-count": "2", "content-length": "500"},
+            "body": {"model": "m", "system": [], "tools": [], "messages": []},
+        },
+        "response": {"status": 200},
+    }
+    parsed = models.parse_record(rec, log_fn=lambda sev, msg: None)
+    assert parsed["request_meta"]["retry_count"] == 2
+    assert parsed["request_meta"]["content_length"] == 500
+
+
 def test_parse_record_extracts_system_chunks_and_tools():
     rec = {
         "request": {
@@ -558,6 +574,24 @@ def check_completeness(model_name: str, instance: BaseModel, log_fn) -> None:
             log_fn(severity, f"{model_name}.{field} missing (KEEP-tier field)")
 
 
+def _header_get(headers: dict, name: str):
+    """Case-insensitive header lookup -- captured header casing varies
+    across real traffic (confirmed against real captures during design
+    review: `X-Claude-Code-Session-Id`, `x-client-request-id`, and
+    `X-Stainless-Retry-Count` all appear with different casing
+    conventions on the same record). A plain `.get(name)` would silently
+    return None on real data even though the header is present. Mirrors
+    store.py's own `header_get` -- duplicated locally rather than
+    imported to avoid a models.py <-> store.py circular import."""
+    if not headers:
+        return None
+    low = name.lower()
+    for k, v in headers.items():
+        if k.lower() == low:
+            return v
+    return None
+
+
 def _int_or_none(value):
     try:
         return int(value) if value is not None else None
@@ -596,8 +630,8 @@ def parse_record(rec: dict, log_fn) -> dict:
         "output_config_effort": (req_body.get("output_config") or {}).get("effort"),
         "context_management_edits": (req_body.get("context_management") or {}).get("edits"),
         "previous_message_id": (req_body.get("diagnostics") or {}).get("previous_message_id"),
-        "retry_count": _int_or_none(req_headers.get("X-Stainless-Retry-Count")),
-        "content_length": _int_or_none(req_headers.get("Content-Length")),
+        "retry_count": _int_or_none(_header_get(req_headers, "X-Stainless-Retry-Count")),
+        "content_length": _int_or_none(_header_get(req_headers, "Content-Length")),
         "host": req.get("host"),
     }
     request_meta = RequestMeta.model_validate(request_meta_raw)
@@ -645,7 +679,7 @@ def validate_usage(usage_raw: Optional[dict], log_fn) -> dict:
 - [ ] **Step 5: Run to verify pass**
 
 Run: `cd ingest-api && python -m pytest tests/test_models.py -v`
-Expected: 7 passed
+Expected: 8 passed
 
 - [ ] **Step 6: Commit**
 
@@ -1340,12 +1374,21 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
     whatever's new beyond that point, and returns
     (last_matched_or_appended_position, divergence_detected).
 
-    divergence_detected is True when the match stops SHORT of the full
-    stored history (not just "new content beyond it") -- e.g. a /compact
-    replaced the history wholesale. When True, the caller must NOT treat
-    the returned position (None) as usable for reconstruction; this
-    turn's messages should be stored degraded/inline instead (see
-    store.py) rather than corrupting this append-only log."""
+    divergence_detected is True when the match stops short WITHIN the
+    overlapping range -- i.e. some position both `stored` and
+    `incoming_messages` actually cover disagrees (e.g. a /compact
+    replaced the history wholesale). This is deliberately NOT the same
+    as "incoming is shorter than stored": a redelivery-repair call (see
+    store.py's dedup_complete gating) legitimately resends only the
+    REQUEST-side history, which is one message shorter than what's
+    already stored once a prior attempt's response was committed --
+    that must NOT be flagged as divergence, or every repair would
+    falsely null out the turn's positions. Divergence is real only when
+    the match stops before the end of *both* lists it could have
+    reached. When True, the caller must NOT treat the returned position
+    (None) as usable for reconstruction; this turn's messages should be
+    stored degraded/inline instead (see store.py) rather than
+    corrupting this append-only log."""
     cur.execute(
         "select position, content_hash from session_messages where session_id=%s order by position",
         (session_id,),
@@ -1360,7 +1403,7 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
             break
         match_len += 1
 
-    if match_len < len(stored):
+    if match_len < len(stored) and match_len < len(incoming_hashes):
         return None, True
 
     if not incoming_messages:
@@ -1370,6 +1413,14 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
     last_position = stored[match_len - 1][0] if match_len > 0 else None
     for i in range(match_len, len(incoming_messages)):
         msg = incoming_messages[i]
+        # `last_position` advances unconditionally here, regardless of
+        # whether the INSERT below actually wrote a new row or the
+        # `on conflict ... do nothing` silently no-opped it. That's only
+        # safe because Task 8's per-session advisory lock guarantees no
+        # other turn for this session can be racing this same
+        # read-modify-write concurrently -- the lock is the actual
+        # correctness guarantee, not this function's own bookkeeping.
+        # Do not weaken/remove the lock without revisiting this.
         cur.execute(
             """
             insert into session_messages (session_id, position, role, content, content_hash, first_seen_raw_id)
@@ -1496,61 +1547,69 @@ Add to `ingest-api/dedup.py`:
 ```python
 def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
                         tools: list, messages: list, response_content: list, log_fn) -> dict:
-    """Runs the system-chunk/tool/message dedup steps for one turn. Each
-    step runs inside its own SAVEPOINT (a nested `conn.transaction()`
-    block -- maps to SAVEPOINT ... RELEASE/ROLLBACK TO when already
-    inside psycopg's outer transaction), so a failure in one step is
-    logged and does NOT abort the whole surrounding transaction or block
-    the other steps. This is the mechanism the "logs and continues"
-    fault model in the design spec actually depends on -- a single
-    Postgres transaction aborts entirely on the first unhandled error
-    otherwise. A per-session advisory lock serializes the
-    read-modify-write on message positions across concurrent turns for
-    the same session (see docstring in acquire_session_lock)."""
+    """Runs the system-chunk/tool/message dedup steps for one turn.
+
+    IMPORTANT psycopg3 nesting detail this depends on: `conn.transaction()`
+    only compiles to a real `SAVEPOINT` when it is entered while ANOTHER
+    `conn.transaction()` block from the same connection is still open --
+    i.e. genuine Python nesting, not just sequential sibling calls.
+    Sibling (non-nested) `with conn.transaction():` blocks are each an
+    independent `BEGIN...COMMIT`. That's why everything below lives
+    inside ONE outer `with conn.transaction():` for the whole function:
+    it's what makes each step's inner `with conn.transaction():` a real
+    SAVEPOINT (so a failure in one step rolls back only that step,
+    without aborting the others -- the "logs and continues" fault model
+    the design spec depends on), AND it's what makes the advisory lock
+    actually span every step it's meant to protect, instead of being
+    acquired and released before anything it should guard even runs."""
     result = {"history_upto_pos": None, "response_msg_pos": None, "divergence_detected": False}
 
-    with conn.cursor() as cur:
-        try:
-            with conn.transaction():
-                acquire_session_lock(cur, session_id)
-        except Exception as exc:
-            log_fn("ERROR", f"advisory lock failed for session {session_id} raw_id={raw_id}: {exc}")
-            return result
+    try:
+        with conn.transaction():  # the ONE real transaction for this whole turn's dedup work
+            with conn.cursor() as cur:
+                acquire_session_lock(cur, session_id)  # held until this outer block exits
 
-        try:
-            with conn.transaction():
-                upsert_system_chunks(cur, session_id, raw_id, system_chunks)
-        except Exception as exc:
-            log_fn("WARNING", f"system chunk dedup failed for raw_id={raw_id}: {exc}")
+                try:
+                    with conn.transaction():  # genuinely nested -> SAVEPOINT
+                        upsert_system_chunks(cur, session_id, raw_id, system_chunks)
+                except Exception as exc:
+                    log_fn("WARNING", f"system chunk dedup failed for raw_id={raw_id}: {exc}")
 
-        try:
-            with conn.transaction():
-                upsert_tool_versions(cur, session_id, raw_id, tools)
-        except Exception as exc:
-            log_fn("WARNING", f"tool version dedup failed for raw_id={raw_id}: {exc}")
+                try:
+                    with conn.transaction():
+                        upsert_tool_versions(cur, session_id, raw_id, tools)
+                except Exception as exc:
+                    log_fn("WARNING", f"tool version dedup failed for raw_id={raw_id}: {exc}")
 
-        # Tracked explicitly rather than inferred from result["history_upto_pos"]
-        # being non-None: a legitimate first-turn-with-empty-history call
-        # also returns history_upto_pos=None with divergence=False (not an
-        # error), so "is None" alone can't distinguish that from a genuine
-        # append_messages exception -- only this flag can.
-        message_step_succeeded = False
-        try:
-            with conn.transaction():
-                history_upto_pos, divergence = append_messages(cur, session_id, raw_id, messages)
-                result["history_upto_pos"] = history_upto_pos
-                result["divergence_detected"] = divergence
-                message_step_succeeded = True
-        except Exception as exc:
-            log_fn("ERROR", f"message append failed for raw_id={raw_id}: {exc}")
+                # Tracked explicitly rather than inferred from
+                # result["history_upto_pos"] being non-None: a legitimate
+                # first-turn-with-empty-history call also returns
+                # history_upto_pos=None with divergence=False (not an
+                # error), so "is None" alone can't distinguish that from
+                # a genuine append_messages exception -- only this flag can.
+                message_step_succeeded = False
+                try:
+                    with conn.transaction():
+                        history_upto_pos, divergence = append_messages(cur, session_id, raw_id, messages)
+                        result["history_upto_pos"] = history_upto_pos
+                        result["divergence_detected"] = divergence
+                        message_step_succeeded = True
+                except Exception as exc:
+                    log_fn("ERROR", f"message append failed for raw_id={raw_id}: {exc}")
 
-        if message_step_succeeded and not result["divergence_detected"]:
-            try:
-                with conn.transaction():
-                    result["response_msg_pos"] = append_response_message(
-                        cur, session_id, raw_id, result["history_upto_pos"], response_content)
-            except Exception as exc:
-                log_fn("ERROR", f"response append failed for raw_id={raw_id}: {exc}")
+                if message_step_succeeded and not result["divergence_detected"]:
+                    try:
+                        with conn.transaction():
+                            result["response_msg_pos"] = append_response_message(
+                                cur, session_id, raw_id, result["history_upto_pos"], response_content)
+                    except Exception as exc:
+                        log_fn("ERROR", f"response append failed for raw_id={raw_id}: {exc}")
+    except Exception as exc:
+        # Catches a failure in acquiring the lock itself (or anything that
+        # escapes the per-step try/excepts above, which shouldn't happen
+        # but must not propagate as an uncaught exception into store.py
+        # either way -- "a turn always gets a row").
+        log_fn("ERROR", f"dedup orchestration failed for session {session_id} raw_id={raw_id}: {exc}")
 
     return result
 
@@ -1602,7 +1661,12 @@ git commit -m "feat(ingest-api): orchestrate dedup steps with per-step savepoint
 - Produces: `store.ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict`
   (same public signature as today, same return shape
   `{"session_id", "raw_id", "inserted"}` — nothing outside `store.py`
-  needs to change, `server.py` is untouched).
+  needs to change, `server.py` is untouched). Also
+  `insert_inline_fallback(cur, raw_id, system_chunks, tools, messages, response_content) -> None`
+  — the design's required fallback for a missing `session_id` or a
+  detected message-history divergence: writes this turn's KEEP/NICE-trimmed
+  content into `raw_data.data` directly rather than silently dropping it
+  (the design's Edge Cases require this; it is not optional).
 
 - [ ] **Step 1: Update the existing tests for the new row shape**
 
@@ -1641,7 +1705,11 @@ FIRST_TURN = {
         "is_stream": False,
         "body": {"id": "msg_1", "model": "claude-opus-4-8", "stop_reason": "end_turn",
                   "content": [{"type": "text", "text": "hi there"}],
-                  "usage": {"input_tokens": 10, "output_tokens": 5}},
+                  # cache_read/creation included -- real Anthropic responses always
+                  # carry these (as 0 when unused); omitting them here would make
+                  # the happy path log spurious Usage-tier ERRORs on every ingest.
+                  "usage": {"input_tokens": 10, "output_tokens": 5,
+                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
     },
 }
 
@@ -1671,7 +1739,8 @@ SECOND_TURN = {
         "is_stream": False,
         "body": {"id": "msg_2", "model": "claude-opus-4-8", "stop_reason": "end_turn",
                   "content": [{"type": "text", "text": "hi again"}],
-                  "usage": {"input_tokens": 20, "output_tokens": 8}},
+                  "usage": {"input_tokens": 20, "output_tokens": 8,
+                            "cache_read_input_tokens": 5, "cache_creation_input_tokens": 0}},
     },
 }
 
@@ -1791,6 +1860,120 @@ def test_ingest_always_writes_a_row_even_with_missing_usage(dsn):
                      (SESSION, "parse_issue"))
         levels = [r[0] for r in cur.fetchall()]
         assert "ERROR" in levels  # missing Usage fields logged at ERROR
+
+
+NO_SESSION_ID_TURN = {
+    "ts": 1782980030.0,
+    "request": {
+        "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
+        "headers": {},  # deliberately no x-claude-code-session-id
+        "body": {
+            "model": "claude-opus-4-8",
+            "system": [{"type": "text", "text": "instructions"}],
+            "tools": [{"name": "Bash", "description": "runs bash"}],
+            "messages": [{"role": "user", "content": "orphan turn"}],
+        },
+    },
+    "response": {
+        "status": 200,
+        "headers": {"request-id": "req_TEST_NO_SESSION"},
+        "is_stream": False,
+        "body": {"id": "msg_orphan", "content": [{"type": "text", "text": "ok"}],
+                  "usage": {"input_tokens": 1, "output_tokens": 1,
+                            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+    },
+}
+
+
+def test_ingest_stores_content_inline_when_session_id_missing(dsn):
+    # Per the design's Edge Cases: with no session_id there's no scope to
+    # dedupe against, but the content must still be stored SOMEWHERE, not
+    # silently dropped (the "never lose data" hard requirement).
+    result = store.ingest(NO_SESSION_ID_TURN, dsn)
+    assert result["session_id"] is None
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data, dedup_complete from raw_data where dedupe_key=%s",
+                     ("req_TEST_NO_SESSION",))
+        data, dedup_complete = cur.fetchone()
+        assert dedup_complete is True
+        assert data is not None
+        assert data["messages"][0]["content"] == [{"type": "text", "text": "orphan turn"}]
+        assert data["response_content"] == [{"type": "text", "text": "ok"}]
+        cur.execute(
+            "delete from raw_data where dedupe_key=%s", ("req_TEST_NO_SESSION",)
+        )
+        conn.commit()
+
+
+def test_redelivery_after_partial_completion_repairs_rather_than_diverges(dsn):
+    # Simulates a crash between run_dedup_for_turn succeeding (the
+    # response message durably committed) and finalize_dedup's own
+    # commit -- dedup_complete stays false. Verifies the redelivery path
+    # (Task 9's is_dedup_complete gate) re-drives cleanly instead of
+    # falsely detecting divergence (the bug the append_messages fix in
+    # Task 7 addresses: a redelivered request's history is legitimately
+    # ONE message shorter than what's already stored, since it doesn't
+    # include its own not-yet-finalized response).
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "insert into sessions (session_id) values (%s) on conflict (session_id) do nothing",
+            (SESSION,),
+        )
+        cur.execute(
+            "insert into raw_data (dedupe_key, session_id, request_meta, response_meta) "
+            "values (%s, %s, %s, %s) returning id",
+            ("dk-repair", SESSION, Jsonb({}), Jsonb({})),
+        )
+        raw_id = cur.fetchone()[0]
+        conn.commit()
+
+    import dedup as dedup_module
+    with psycopg.connect(dsn) as conn:
+        dedup_result = dedup_module.run_dedup_for_turn(
+            conn, SESSION, raw_id,
+            system_chunks=[{"type": "text", "text": "instructions"}],
+            tools=[{"name": "Bash", "description": "runs bash"}],
+            messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            response_content=[{"type": "text", "text": "hi there"}],
+            log_fn=lambda sev, msg: None,
+        )
+        # Simulated crash: dedup_complete is deliberately left false --
+        # finalize_dedup is never called for this "first attempt."
+        assert dedup_result["divergence_detected"] is False
+        assert dedup_result["response_msg_pos"] == 1
+
+    redelivered = {
+        "ts": 1782980040.0,
+        "request": {
+            "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
+            "headers": {"x-claude-code-session-id": SESSION},
+            "body": {
+                "model": "claude-opus-4-8",
+                "system": [{"type": "text", "text": "instructions"}],
+                "tools": [{"name": "Bash", "description": "runs bash"}],
+                "messages": [{"role": "user", "content": "hello"}],  # does NOT include the response
+            },
+        },
+        "response": {
+            "status": 200,
+            "headers": {"request-id": "dk-repair"},  # same dedupe_key -> redelivery of the same turn
+            "is_stream": False,
+            "body": {"id": "msg_repair", "content": [{"type": "text", "text": "hi there"}],
+                      "usage": {"input_tokens": 1, "output_tokens": 1,
+                                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+        },
+    }
+    store.ingest(redelivered, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select dedup_complete, history_upto_pos, response_msg_pos from raw_data where id=%s",
+                     (raw_id,))
+        dedup_complete, history_upto_pos, response_msg_pos = cur.fetchone()
+        assert dedup_complete is True
+        assert history_upto_pos == 0    # NOT None -- no false divergence
+        assert response_msg_pos == 1    # matches the already-committed response, not re-appended
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2   # still just the original 2 rows -- no duplicate insert
 ```
 
 - [ ] **Step 2: Run to verify failure**
@@ -1974,6 +2157,26 @@ def finalize_dedup(cur, raw_id: int, session_id: Optional[str], history_upto_pos
     )
 
 
+def insert_inline_fallback(cur, raw_id: int, system_chunks: list, tools: list,
+                            messages: list, response_content: list) -> None:
+    """Used when session-scoped dedup can't apply at all (no session_id
+    to scope it to) or when append_messages detected history divergence
+    for this turn -- per the design's Edge Cases, this turn's content
+    must still be stored somewhere, just without dedup benefit, rather
+    than silently dropped. Writes the turn's full KEEP/NICE-trimmed
+    content into the now-nullable raw_data.data column as one plain
+    JSON blob (this turn only -- not the whole session's history)."""
+    cur.execute(
+        "update raw_data set data=%s where id=%s",
+        (Jsonb({
+            "system_chunks": system_chunks,
+            "tools": tools,
+            "messages": messages,
+            "response_content": response_content,
+        }), raw_id),
+    )
+
+
 def bump_turn_count(cur, session_id: Optional[str]) -> None:
     if not session_id:
         return
@@ -2046,18 +2249,36 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                 already_complete = (not inserted) and is_dedup_complete(cur, raw_id)
             conn.commit()
 
-            if not already_complete and meta["session_id"]:
+            if not already_complete:
                 def _dedup_log(severity: str, message: str) -> None:
                     log_event(severity, "ingest_api", "dedup_issue", message,
                               session_id=meta["session_id"], raw_id=raw_id, dsn=dsn)
 
-                dedup_result = dedup.run_dedup_for_turn(
-                    conn, meta["session_id"], raw_id,
-                    parsed["system_chunks"], parsed["tools"], parsed["messages"],
-                    trimmed_response_content,
-                    log_fn=_dedup_log,
-                )
+                if meta["session_id"]:
+                    dedup_result = dedup.run_dedup_for_turn(
+                        conn, meta["session_id"], raw_id,
+                        parsed["system_chunks"], parsed["tools"], parsed["messages"],
+                        trimmed_response_content,
+                        log_fn=_dedup_log,
+                    )
+                    # Per the design's Edge Cases: divergence means the
+                    # session-scoped append-only log couldn't safely
+                    # accept this turn's messages -- it must still be
+                    # stored (inline fallback), never silently dropped.
+                    needs_inline_fallback = dedup_result["divergence_detected"]
+                else:
+                    # No session_id at all -- there is no scope to dedupe
+                    # against, so this turn's content can only be stored
+                    # inline. Not an error case, just a different path.
+                    dedup_result = {"history_upto_pos": None, "response_msg_pos": None,
+                                     "divergence_detected": False}
+                    needs_inline_fallback = True
+
                 with conn.cursor() as cur:
+                    if needs_inline_fallback:
+                        insert_inline_fallback(
+                            cur, raw_id, parsed["system_chunks"], parsed["tools"],
+                            parsed["messages"], trimmed_response_content)
                     if inserted and is_message_call(meta["path"], meta["status"]):
                         bump_turn_count(cur, meta["session_id"])
                     finalize_dedup(
@@ -2067,10 +2288,6 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                         reconstructed.get("stop_reason"), reconstructed.get("id"),
                         usage,
                     )
-                conn.commit()
-            elif inserted and is_message_call(meta["path"], meta["status"]):
-                with conn.cursor() as cur:
-                    bump_turn_count(cur, meta["session_id"])
                 conn.commit()
 
             log_event(
@@ -2174,7 +2391,8 @@ def test_concurrent_turns_on_one_session_do_not_lose_or_corrupt_messages(dsn):
                 "headers": {"request-id": f"req_CONCURRENT_{n}"},
                 "is_stream": False,
                 "body": {"id": f"msg_concurrent_{n}", "content": [{"type": "text", "text": f"reply-{n}"}],
-                          "usage": {"input_tokens": 1, "output_tokens": 1}},
+                          "usage": {"input_tokens": 1, "output_tokens": 1,
+                                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
             },
         }
 
@@ -2194,19 +2412,47 @@ def test_concurrent_turns_on_one_session_do_not_lose_or_corrupt_messages(dsn):
 
     assert errors == []  # no unique-constraint failure surfaced to the caller
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
-        cur.execute("select position from session_messages where session_id=%s order by position", (SESSION,))
-        positions = [r[0] for r in cur.fetchall()]
+        cur.execute("select position, content::text from session_messages where session_id=%s order by position",
+                     (SESSION,))
+        rows = cur.fetchall()
+        positions = [r[0] for r in rows]
+        all_content = " ".join(r[1] for r in rows)
+
+        # Contiguity alone is NOT sufficient here: `on conflict (session_id,
+        # position) do nothing` means a lost race silently drops the loser's
+        # write with no exception and no gap in what survives -- the
+        # surviving rows would still look perfectly contiguous. The real
+        # assertion is that BOTH concurrent turns' distinctly-identifiable
+        # content actually made it in, not just that whatever did survive
+        # is well-formed.
         assert positions == list(range(len(positions)))  # strictly sequential, no gaps or dupes
+        assert "concurrent-2" in all_content and "concurrent-3" in all_content
+        assert "reply-2" in all_content and "reply-3" in all_content
+        assert len(rows) == 6  # 2 from FIRST_TURN's setup + 2 user + 2 response from the concurrent pair
+
+        # Also confirm neither turn's own row got stuck with null positions
+        # (which a lost race, absent the fix, could otherwise produce).
+        cur.execute("select response_msg_pos from raw_data where dedupe_key in (%s, %s)",
+                     ("req_CONCURRENT_2", "req_CONCURRENT_3"))
+        assert all(r[0] is not None for r in cur.fetchall())
 ```
 
-- [ ] **Step 2: Run to verify failure**
+- [ ] **Step 2: Run it**
 
 Run: `cd ingest-api && python -m pytest tests/test_store.py -v -k concurrent`
-Expected: likely FAIL or flaky at this point if `run_dedup_for_turn`'s
-advisory lock isn't yet effectively serializing — this is the point of
-the test. If it already passes reliably across several runs, that's
-fine too (the lock from Task 8 may already fully cover it); either way,
-proceed to Step 3 to confirm.
+Expected: PASS. This test asserts actual content presence (both
+`concurrent-2`/`concurrent-3` and `reply-2`/`reply-3` must appear, plus
+an exact row count) specifically because contiguous, gap-free positions
+alone do NOT prove nothing was lost — `on conflict (session_id,
+position) do nothing` silently swallows a losing race with no
+exception and no visible gap, so a weaker assertion here would go green
+even with a dropped turn. If Task 8's advisory lock is genuinely held
+for the whole `run_dedup_for_turn` call (a single outer
+`with conn.transaction():` wrapping the lock acquisition and every
+step, per that task's fix), this passes reliably; if the lock were
+instead acquired-and-released before the steps it should protect (the
+bug this design review caught), this test would intermittently show a
+missing `concurrent-N`/`reply-N` pair.
 
 - [ ] **Step 3: Run it several times to check for flakiness**
 
@@ -2252,7 +2498,8 @@ def test_compact_style_history_replacement_is_detected_as_divergence_not_corrupt
             "headers": {"request-id": "req_TEST_COMPACT"},
             "is_stream": False,
             "body": {"id": "msg_compact", "content": [{"type": "text", "text": "continuing..."}],
-                      "usage": {"input_tokens": 1, "output_tokens": 1}},
+                      "usage": {"input_tokens": 1, "output_tokens": 1,
+                                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
         },
     }
     store.ingest(compacted_turn, dsn)
@@ -2368,29 +2615,71 @@ git commit -m "docs: update HANDOVER.md for the raw_data dedup redesign"
 
 ## Self-Review
 
+This plan went through a second adversarial review pass after the first
+draft. Three real bugs were found and fixed directly in the tasks above
+(not just noted): (1) the advisory lock in Task 8 was originally acquired
+and released via a sibling `with conn.transaction():` block that exited
+*before* the steps it was meant to protect even ran — psycopg3 only
+compiles nested `conn.transaction()` calls to `SAVEPOINT`s when they are
+genuinely, syntactically nested inside a still-open outer one; sibling
+calls are each an independent `BEGIN...COMMIT`. Fixed by wrapping the
+lock acquisition and all four dedup steps in one real outer transaction.
+(2) Task 9 never actually implemented the design's required
+inline-fallback storage for a missing `session_id` or a detected
+history-divergence turn — both cases silently dropped the turn's
+message/system/tool content while still reporting success. Fixed with a
+new `insert_inline_fallback` function and unified branching logic, plus
+dedicated tests. (3) `append_messages`'s divergence check
+(`match_len < len(stored)`) falsely flagged the redelivery-repair path as
+divergence, since a redelivered request's history is legitimately one
+message shorter than what's already stored (it doesn't include its own
+not-yet-finalized response) — fixed by requiring the mismatch to fall
+within the *overlapping* range of both lists
+(`match_len < len(stored) and match_len < len(incoming)`), with a
+dedicated repair test.
+
+The original Task 10 concurrency test was also strengthened: it initially
+only asserted position contiguity, which a lost write from
+`on conflict ... do nothing` would satisfy even while silently dropping
+an entire turn's content (no exception, no gap) — it now asserts the
+actual distinct content of both concurrent turns survived, which is
+what the test exists to catch.
+
 **Spec coverage:**
 - Data model (all 6 new/modified tables) → Task 1.
 - SSE reconstruction + non-stream normalization (step 1) → Task 4.
 - Hashing/canonicalization + content-shape normalization (Edge Cases) → Task 2.
 - Pydantic models, extra-ignored, missing-tolerant, severity-tiered
-  completeness logging → Task 3.
+  completeness logging, case-insensitive header lookup → Task 3.
 - System chunk dedup (per-slot, per-session) → Task 5.
 - Tool version dedup (per-name, reorder-tolerant) → Task 6.
-- Message append + LCP divergence detection → Task 7.
-- Per-step SAVEPOINTs, per-session advisory lock, orchestration → Task 8.
+- Message append + LCP divergence detection (overlapping-range check) → Task 7.
+- Per-step SAVEPOINTs genuinely nested inside one real outer transaction,
+  per-session advisory lock actually held for the whole call,
+  orchestration → Task 8.
 - `store.ingest()` rewiring, `dedup_complete` gating/repair-on-redelivery,
-  "a turn always gets a row" → Task 9.
-- token_counters wired up (Minor B from review) → Task 9's `finalize_dedup`.
+  inline fallback for missing-session/divergent turns, "a turn always
+  gets a row" → Task 9.
+- token_counters wired up (Minor B from the design review) → Task 9's `finalize_dedup`.
 - Round-trip test (linchpin of append-only model) → Task 7.
-- Concurrency test → Task 10.
+- Concurrency test (asserting actual content survival, not just
+  contiguity) → Task 10.
 - `/compact` divergence regression → Task 10.
 - Storage-size proof (the actual goal of this whole project) → Task 10.
 - Idempotency (repeat `dedupe_key`) → Task 9's test suite.
+- Repair-after-partial-completion (redelivery with `dedup_complete=false`) → Task 9's test suite.
+- Missing-`session_id` inline fallback → Task 9's test suite.
 - Fault injection ("a turn always gets a row" with missing `usage`) → Task 9's test suite.
 - `data` column nullable migration → Task 1.
 - Documentation → Task 11.
 - Explicitly-deferred fast path (`previous_message_id`) → noted in Global
   Constraints, not silently dropped.
+- `response_meta`'s `context_management.applied_edits` (NICE-tier, per
+  the design's Field Reference appendix) is deliberately NOT threaded
+  through `sse_reconstruct`/`store.py` in this plan — cut under the
+  NICE rule (POC scope, don't gold-plate a field explicitly marked "cut
+  first under pressure") rather than an oversight. Noting this
+  explicitly rather than silently claiming full coverage.
 
 **Placeholder scan:** no TBD/TODO; every step has runnable code or an
 exact command with an expected result stated.
@@ -2401,7 +2690,13 @@ and return dict keys (`history_upto_pos`, `response_msg_pos`,
 Task 9's `store.py` usage. `models.parse_record`'s return dict keys
 (`request_meta`, `response_meta`, `system_chunks`, `tools`, `messages`)
 match exactly between Task 3 and Tasks 9-10's usage.
+`models.trim_content_blocks` (public, renamed from the original
+`_trim_content_blocks`) is called identically from `parse_record`
+(Task 3) and `store.ingest()` (Task 9) — this is what makes the
+round-trip test in Task 7 an accurate simulation of what production code
+actually does, not a parallel implementation that could drift from it.
 `sse_reconstruct.reconstruct_response`'s return keys (`id`, `model`,
 `content`, `stop_reason`, `usage`, `diagnostics`) match between Task 4
 and Task 9. `log_fn(severity, message)` signature is consistent across
-Tasks 3, 8, and 9's wiring.
+Tasks 3, 8, and 9's wiring. `insert_inline_fallback`'s parameter order
+matches its one call site in Task 9 exactly.
