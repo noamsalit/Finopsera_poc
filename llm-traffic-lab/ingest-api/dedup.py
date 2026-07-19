@@ -149,3 +149,92 @@ def append_response_message(cur, session_id: str, raw_id: int, history_upto_pos,
         (session_id, position, "assistant", Jsonb(msg), h, raw_id),
     )
     return position
+
+
+def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
+                        tools: list, messages: list, response_content: list, log_fn) -> dict:
+    """Runs the system-chunk/tool/message dedup steps for one turn.
+
+    IMPORTANT psycopg3 nesting detail this depends on: `conn.transaction()`
+    only compiles to a real `SAVEPOINT` when it is entered while ANOTHER
+    `conn.transaction()` block from the same connection is still open --
+    i.e. genuine Python nesting, not just sequential sibling calls.
+    Sibling (non-nested) `with conn.transaction():` blocks are each an
+    independent `BEGIN...COMMIT`. That's why everything below lives
+    inside ONE outer `with conn.transaction():` for the whole function:
+    it's what makes each step's inner `with conn.transaction():` a real
+    SAVEPOINT (so a failure in one step rolls back only that step,
+    without aborting the others -- the "logs and continues" fault model
+    the design spec depends on), AND it's what makes the advisory lock
+    actually span every step it's meant to protect, instead of being
+    acquired and released before anything it should guard even runs."""
+    result = {"history_upto_pos": None, "response_msg_pos": None, "divergence_detected": False}
+
+    try:
+        with conn.transaction():  # the ONE real transaction for this whole turn's dedup work
+            with conn.cursor() as cur:
+                acquire_session_lock(cur, session_id)  # held until this outer block exits
+
+                try:
+                    with conn.transaction():  # genuinely nested -> SAVEPOINT
+                        upsert_system_chunks(cur, session_id, raw_id, system_chunks)
+                except Exception as exc:
+                    log_fn("WARNING", f"system chunk dedup failed for raw_id={raw_id}: {exc}")
+
+                try:
+                    with conn.transaction():
+                        upsert_tool_versions(cur, session_id, raw_id, tools)
+                except Exception as exc:
+                    log_fn("WARNING", f"tool version dedup failed for raw_id={raw_id}: {exc}")
+
+                # Tracked explicitly rather than inferred from
+                # result["history_upto_pos"] being non-None: a legitimate
+                # first-turn-with-empty-history call also returns
+                # history_upto_pos=None with divergence=False (not an
+                # error), so "is None" alone can't distinguish that from
+                # a genuine append_messages exception -- only this flag can.
+                message_step_succeeded = False
+                try:
+                    with conn.transaction():
+                        history_upto_pos, divergence = append_messages(cur, session_id, raw_id, messages)
+                        result["history_upto_pos"] = history_upto_pos
+                        result["divergence_detected"] = divergence
+                        message_step_succeeded = True
+                except Exception as exc:
+                    log_fn("ERROR", f"message append failed for raw_id={raw_id}: {exc}")
+
+                if message_step_succeeded and not result["divergence_detected"]:
+                    try:
+                        with conn.transaction():
+                            result["response_msg_pos"] = append_response_message(
+                                cur, session_id, raw_id, result["history_upto_pos"], response_content)
+                    except Exception as exc:
+                        log_fn("ERROR", f"response append failed for raw_id={raw_id}: {exc}")
+    except Exception as exc:
+        # Catches a failure in acquiring the lock itself, or -- rarer but
+        # real -- the OUTER transaction's own commit failing (e.g. a
+        # dropped connection at exactly the wrong moment) after `result`
+        # was already populated with positions computed during the (now
+        # rolled-back) transaction. Those positions describe work that no
+        # longer exists in the database, so they must not be trusted:
+        # resetting the whole dict here, WITH divergence_detected forced
+        # to True (not False), routes store.py into the same
+        # already-tested inline-fallback path real divergence uses --
+        # reusing that path rather than inventing a second one, and
+        # critically avoiding silently losing this turn's content the
+        # same way the missing-fallback bug from the prior review pass
+        # did.
+        log_fn("ERROR", f"dedup orchestration failed for session {session_id} raw_id={raw_id}: {exc}")
+        result = {"history_upto_pos": None, "response_msg_pos": None, "divergence_detected": True}
+
+    return result
+
+
+def acquire_session_lock(cur, session_id: str) -> None:
+    """Postgres advisory lock scoped to the current transaction (released
+    automatically at commit/rollback), keyed by a hash of session_id.
+    Serializes the message-position read-modify-write across concurrent
+    turns for the same session -- concurrent same-session traffic is a
+    real, previously-observed failure mode in this codebase (see
+    store.py's connection-wedge history), not a hypothetical."""
+    cur.execute("select pg_advisory_xact_lock(hashtext(%s))", (session_id,))

@@ -273,3 +273,52 @@ def test_round_trip_reconstruction_matches_resent_history(conn):
     with conn.cursor() as cur:
         cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 1  # confirms it matched rather than duplicated
+
+
+def test_run_dedup_for_turn_happy_path(conn):
+    raw_id = _insert_raw_stub(conn, "dk-12")
+    result = dedup.run_dedup_for_turn(
+        conn, SESSION, raw_id,
+        system_chunks=[{"type": "text", "text": "static"}],
+        tools=[{"name": "Bash", "description": "runs bash"}],
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        response_content=[{"type": "text", "text": "hello"}],
+        log_fn=lambda sev, msg: None,
+    )
+    assert result["divergence_detected"] is False
+    assert result["history_upto_pos"] == 0
+    assert result["response_msg_pos"] == 1
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_system_chunks where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2
+
+
+def test_run_dedup_for_turn_one_bad_step_does_not_block_the_others(conn):
+    # A malformed tool entry (name is an int, not a string -- content_hash
+    # will still succeed since hashing is shape-agnostic, so instead force
+    # a real failure: a tool dict that can't be JSON-serialized).
+    raw_id = _insert_raw_stub(conn, "dk-13")
+    bad_tools = [{"name": "Bash", "description": object()}]  # not JSON-serializable
+    logged = []
+    result = dedup.run_dedup_for_turn(
+        conn, SESSION, raw_id,
+        system_chunks=[{"type": "text", "text": "static"}],
+        tools=bad_tools,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+        response_content=[{"type": "text", "text": "hello"}],
+        log_fn=lambda sev, msg: logged.append((sev, msg)),
+    )
+    # tools failed and was logged...
+    assert any("tool" in msg.lower() for sev, msg in logged)
+    # ...but system chunks and messages still committed
+    assert result["history_upto_pos"] == 0
+    assert result["response_msg_pos"] == 1
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_system_chunks where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 0  # the bad step rolled back, nothing partial
