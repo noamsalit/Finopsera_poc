@@ -31,18 +31,18 @@ Then proceed as normal below.
 
 ## First-time setup
 
-Run from the **downloaded bundle location** (not the copied
-`~/.claude/skills/...` location — no copy is made; this skill runs
-in place, unlike `mitm-local-capture`, since there's no persistent
-background process to install):
+Run from the **downloaded bundle location**:
 
 - Windows: `powershell -ExecutionPolicy Bypass -File scripts\setup-connection.ps1`
 - macOS: `bash scripts/setup-connection.sh`
 
-Idempotent — safe to re-run. If no SSH key exists yet, it generates one
-(no passphrase) and prints the **public** key. Tell the user to send that
-public key to the lab admin (Slack, email, whatever — it's safe to share,
-it's not a secret) and wait for confirmation their access has been
+The first thing this does is copy itself into `~/.claude/skills/mitm-lab-admin`
+(user-level), same as `mitm-local-capture` does, so it's available in any
+future Claude Code session without needing the downloaded bundle to still
+exist. Idempotent — safe to re-run. If no SSH key exists yet, it generates
+one (no passphrase) and prints the **public** key. Tell the user to send
+that public key to the lab admin (Slack, email, whatever — it's safe to
+share, it's not a secret) and wait for confirmation their access has been
 granted before trying to connect.
 
 ## Connect and query

@@ -3,6 +3,12 @@
 This folder sets up read-only access to the captured Claude traffic data
 so you can query, aggregate, and explore it however fits your analysis.
 
+This downloaded/unzipped folder is a one-time installer bundle — step 2
+below copies the skill to `~/.claude/skills/mitm-lab-admin` the first
+time it runs, so it's available in any future Claude Code session. You
+don't need to keep this folder around after that (though it's harmless
+to leave it — re-running its scripts is safe and idempotent).
+
 ## What to do (recommended — no agent needed)
 
 Every step here is a single, self-contained script. Running them

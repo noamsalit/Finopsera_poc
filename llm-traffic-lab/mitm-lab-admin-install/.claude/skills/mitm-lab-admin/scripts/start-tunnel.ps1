@@ -6,14 +6,13 @@
 
 $ErrorActionPreference = "Stop"
 
-$BundleRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))  # .../mitm-lab-admin-install
-$ConfigPath = Join-Path $BundleRoot "admin-config.env"
+$ConfigPath = Join-Path (Split-Path -Parent $PSScriptRoot) "admin-config.env"  # .../mitm-lab-admin/admin-config.env -- valid from both the bundle and the installed ~/.claude/skills/mitm-lab-admin copy
 $KeyPath = Join-Path $env:USERPROFILE ".ssh\mitm_lab_admin_ed25519"
 $PidFile = Join-Path $env:TEMP "mitm-lab-admin-tunnel.pid"
 $LocalPort = 15432
 
 if (-not (Test-Path $ConfigPath)) {
-    throw "$ConfigPath not found -- this script must be run from the downloaded bundle location."
+    throw "$ConfigPath not found -- run setup-connection.ps1 first."
 }
 if (-not (Test-Path $KeyPath)) {
     throw "No SSH key found at $KeyPath -- run setup-connection.ps1 first."

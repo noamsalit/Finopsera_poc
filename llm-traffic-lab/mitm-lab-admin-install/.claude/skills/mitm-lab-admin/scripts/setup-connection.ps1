@@ -1,11 +1,22 @@
 # .claude/skills/mitm-lab-admin/scripts/setup-connection.ps1
-# Generates an SSH keypair for connecting to the mitm-lab read-only
-# database, if one doesn't already exist. Never reads or prints the
-# private key's contents -- only ever references it by path. Prints the
-# PUBLIC key for the user to send to the lab admin. See
+# Copies this skill to ~/.claude/skills/mitm-lab-admin (so it's available
+# in any future Claude Code session without needing the downloaded bundle
+# to still exist), then generates an SSH keypair for connecting to the
+# mitm-lab read-only database, if one doesn't already exist. Never reads
+# or prints the private key's contents -- only ever references it by
+# path. Prints the PUBLIC key for the user to send to the lab admin. See
 # docs/superpowers/specs/2026-07-19-mitm-lab-admin-design.md.
 
 $ErrorActionPreference = "Stop"
+
+# .../mitm-lab-admin-install/.claude/skills/mitm-lab-admin (this script's
+# own containing skill directory) -- one level up from scripts/.
+$SkillSourceDir = Split-Path -Parent $PSScriptRoot
+$InstallDir = Join-Path $env:USERPROFILE ".claude\skills\mitm-lab-admin"
+
+Write-Host "Copying skill to $InstallDir ..."
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+Copy-Item -Path (Join-Path $SkillSourceDir "*") -Destination $InstallDir -Recurse -Force
 
 $KeyPath = Join-Path $env:USERPROFILE ".ssh\mitm_lab_admin_ed25519"
 $PubKeyPath = "$KeyPath.pub"
