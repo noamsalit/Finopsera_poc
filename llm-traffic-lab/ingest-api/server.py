@@ -12,10 +12,9 @@ import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
 
 import store
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", 5 * 1024 * 1024))  # 5 MB
@@ -23,6 +22,26 @@ RATE_LIMIT_PER_MINUTE = int(os.environ.get("RATE_LIMIT_PER_MINUTE", 120))
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", 8090))
 CERT_FILE = os.environ.get("INGEST_TLS_CERT", "certs/ingest-api-cert.pem")
 KEY_FILE = os.environ.get("INGEST_TLS_KEY", "certs/ingest-api-key.pem")
+
+# File handler is on top of Docker's own json-file log driver (also capped
+# at 10m/5 in docker-compose.ingest-api.yml) -- this one lives at a plain
+# path on the mounted volume so it can be tailed/grepped directly without
+# going through `docker logs`.
+LOG_FILE_PATH = os.environ.get("LOG_FILE_PATH", "logs/ingest-api.log")
+LOG_FILE_MAX_BYTES = 10 * 1024 * 1024
+LOG_FILE_BACKUP_COUNT = 5
+_log_dir = os.path.dirname(LOG_FILE_PATH)
+if _log_dir:
+    os.makedirs(_log_dir, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        RotatingFileHandler(LOG_FILE_PATH, maxBytes=LOG_FILE_MAX_BYTES, backupCount=LOG_FILE_BACKUP_COUNT),
+    ],
+)
 
 _rate_lock = threading.Lock()
 _rate_state: dict[str, list] = {}

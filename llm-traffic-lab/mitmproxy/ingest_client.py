@@ -26,7 +26,7 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "data"))
 JSONL_FALLBACK = DATA_DIR / "mitm-local-capture.jsonl"
 
 LOG_FILE_PATH = DATA_DIR / "mitm-ingest-client.log"
-LOG_FILE_MAX_BYTES = 50 * 1024 * 1024
+LOG_FILE_MAX_BYTES = 10 * 1024 * 1024
 LOG_FILE_BACKUP_COUNT = 5
 
 _file_logger: Optional[logging.Logger] = None

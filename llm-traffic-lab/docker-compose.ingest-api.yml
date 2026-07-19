@@ -15,6 +15,7 @@ services:
       - INGEST_TLS_KEY=/certs/ingest-api-key.pem
     volumes:
       - ./ingest-api/certs:/certs:ro
+      - ./ingest-api/logs:/app/logs
     networks:
       - finops-net
     restart: unless-stopped
