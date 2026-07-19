@@ -23,10 +23,10 @@ if [ ! -f "$KEY_PATH" ]; then
     exit 1
 fi
 
-VM_HOST=$(grep '^VM_HOST=' "$CONFIG_PATH" | cut -d= -f2-)
-SSH_PORT=$(grep '^SSH_PORT=' "$CONFIG_PATH" | cut -d= -f2-)
-SSH_USER=$(grep '^SSH_USER=' "$CONFIG_PATH" | cut -d= -f2-)
-PG_PORT=$(grep '^PG_PORT=' "$CONFIG_PATH" | cut -d= -f2-)
+VM_HOST=$(grep '^VM_HOST=' "$CONFIG_PATH" | cut -d= -f2- | tr -d '\r')
+SSH_PORT=$(grep '^SSH_PORT=' "$CONFIG_PATH" | cut -d= -f2- | tr -d '\r')
+SSH_USER=$(grep '^SSH_USER=' "$CONFIG_PATH" | cut -d= -f2- | tr -d '\r')
+PG_PORT=$(grep '^PG_PORT=' "$CONFIG_PATH" | cut -d= -f2- | tr -d '\r')
 if [ -z "$VM_HOST" ] || [ -z "$SSH_PORT" ] || [ -z "$SSH_USER" ] || [ -z "$PG_PORT" ]; then
     echo "ERROR: $CONFIG_PATH is missing VM_HOST, SSH_PORT, SSH_USER, or PG_PORT." >&2
     exit 1
