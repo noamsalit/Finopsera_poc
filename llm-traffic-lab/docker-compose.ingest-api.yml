@@ -1,0 +1,36 @@
+# docker-compose.ingest-api.yml
+# Ingest API -- see docs/specs/local-mitm-capture-and-ingest-api.md.
+# Bound to 127.0.0.1 for today's local validation, where this machine
+# stands in for a future real VM. A real deployment would bind 0.0.0.0
+# on that VM instead, since this service is meant to be genuinely public.
+services:
+  ingest-api:
+    build: ./ingest-api
+    ports:
+      - "${INGEST_BIND:-127.0.0.1}:8090:8090"
+    environment:
+      - INGEST_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
+      - INGEST_TOKEN=${INGEST_TOKEN}
+      - INGEST_TLS_CERT=/certs/ingest-api-cert.pem
+      - INGEST_TLS_KEY=/certs/ingest-api-key.pem
+    volumes:
+      - ./ingest-api/certs:/certs:ro
+    networks:
+      - finops-net
+    restart: unless-stopped
+    # Docker's default json-file driver has no size cap -- every request
+    # logs a line (see server.py's log_message override), so an unbounded
+    # log grows forever under real production traffic. The durable,
+    # queryable log is the Postgres `logs` table (via store.py's
+    # log_event()); this container log is just an operational/debugging
+    # aid, so bounding it costs nothing. Mirrors the 50MB-total budget
+    # already used for the local client's own rotating log.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  finops-net:
+    external: true

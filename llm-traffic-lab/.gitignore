@@ -9,3 +9,8 @@ __pycache__/
 .venv/
 mitmproxy/certs/*
 !mitmproxy/certs/.gitkeep
+.mitm-lab/
+ingest-api/certs/
+ingest-api-remote/certs/
+.hetzner-lab/
+.superpowers/

@@ -1,69 +1,53 @@
-"""DB writer for the mitm capture addon. Standalone — no dependency on
-attribution/loader (see attribution/docs/specs/08-mitm-live-ingest.md).
-Writes only to sessions + raw_data (+ logs for troubleshooting);
-token_counters/turn_classification are out of scope."""
+"""DB writer for the ingest API. Own copy -- not shared with
+mitmproxy/db.py or attribution/loader (established project convention:
+see attribution/docs/specs/08-mitm-live-ingest.md). Writes only to
+sessions + raw_data (+ logs); token_counters/turn_classification are out
+of scope. See docs/specs/local-mitm-capture-and-ingest-api.md."""
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
-from pathlib import Path
 from typing import Optional
 
 import psycopg
 from psycopg.types.json import Jsonb
 
 DEFAULT_DSN = os.environ.get(
-    "FINOPS_DSN",
-    "host=localhost port=5432 dbname=finops user=finops password=finops connect_timeout=3",
+    "INGEST_DSN",
+    "host=localhost port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3",
 )
 
-# Local rotating log file — written unconditionally, independent of Postgres,
-# so ingest activity stays visible even during a full DB outage (when the
-# `logs` table itself can't be written to).
-LOG_FILE_PATH = Path(os.environ.get("DATA_DIR", "data")) / "mitm-ingest.log"
-LOG_FILE_MAX_BYTES = 50 * 1024 * 1024
-LOG_FILE_BACKUP_COUNT = 5
-
-_conn: Optional["psycopg.Connection"] = None
-_file_logger: Optional[logging.Logger] = None
-
-
-def _get_file_logger() -> logging.Logger:
-    global _file_logger
-    if _file_logger is None:
-        LOG_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        logger = logging.getLogger("db.ingest.file")
-        logger.setLevel(logging.INFO)
-        logger.propagate = False
-        handler = RotatingFileHandler(
-            LOG_FILE_PATH, maxBytes=LOG_FILE_MAX_BYTES,
-            backupCount=LOG_FILE_BACKUP_COUNT, encoding="utf-8",
-        )
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        logger.addHandler(handler)
-        _file_logger = logger
-    return _file_logger
+# One connection per worker thread, not a single shared module-level
+# connection -- server.py runs on ThreadingHTTPServer, which handles each
+# request on its own thread, and a psycopg connection is not safe for
+# concurrent use from multiple threads at once. A shared connection let
+# two concurrent captures (routine under Desktop's bursty traffic, see
+# addon.py) desync the connection's protocol state, hanging it and every
+# later request that also landed on it -- this is what wedged the
+# deployed server after ~15-27h of normal traffic.
+_local = threading.local()
 
 
 def get_connection(dsn: str = DEFAULT_DSN) -> "psycopg.Connection":
-    global _conn
-    if _conn is None or _conn.closed:
-        _conn = psycopg.connect(dsn)
-    return _conn
+    conn = getattr(_local, "conn", None)
+    if conn is None or conn.closed:
+        conn = psycopg.connect(dsn)
+        _local.conn = conn
+    return conn
 
 
 def _reset_connection() -> None:
-    global _conn
-    if _conn is not None:
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
         try:
-            _conn.close()
+            conn.close()
         except Exception:
             pass
-        _conn = None
+        _local.conn = None
 
 
 def header_get(headers: dict, name: str) -> Optional[str]:
@@ -159,22 +143,10 @@ def bump_turn_count(cur, session_id: Optional[str]) -> None:
 def log_event(level: str, source: str, event: str, message: str = "",
               session_id: Optional[str] = None, raw_id: Optional[int] = None,
               context: Optional[dict] = None, dsn: str = DEFAULT_DSN) -> None:
-    """Writes every event to a local rotating log file unconditionally, then
-    best-effort writes the same event to the `logs` table. The file write
-    never depends on Postgres, so ingest activity stays visible even during a
-    full DB outage — exactly when the `logs` table itself goes blind. Never
-    raises, on either path, so this can never crash the real capture path
-    that calls it."""
-    try:
-        _get_file_logger().info(json.dumps({
-            "ts": datetime.now(timezone.utc).isoformat(),
-            "level": level, "source": source, "event": event,
-            "session_id": session_id, "raw_id": raw_id,
-            "message": message, "context": context,
-        }, default=str))
-    except Exception as exc:
-        logging.warning("db.log_event: could not write local log file (%s)", exc)
-
+    """Best-effort write to the `logs` table. Never raises -- falls back
+    to stdlib logging (captured in the server's own stdout/stderr) if the
+    write itself fails, since there's no client-side fallback file
+    concern here (this process always has the real DB credential)."""
     try:
         conn = get_connection(dsn)
         with conn.cursor() as cur:
@@ -188,18 +160,15 @@ def log_event(level: str, source: str, event: str, message: str = "",
             )
         conn.commit()
     except Exception as exc:
-        logging.warning("db.log_event: could not write to logs table (%s): "
+        logging.warning("store.log_event: could not write to logs table (%s): "
                          "%s/%s/%s %s", exc, level, source, event, message)
 
 
-def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
-    """Insert one captured record into sessions + raw_data.
-
-    Raises on failure — including after one reconnect attempt on a dead
-    connection. Caller (addon.py) is responsible for the JSONL fallback;
-    this function never swallows an error. Every outcome (success, reconnect,
-    final failure) is best-effort logged to the `logs` table via log_event()
-    for troubleshooting."""
+def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
+    """Insert one captured record into sessions + raw_data. Raises on
+    failure after one reconnect attempt -- server.py turns that into a
+    500 response, and the client's own JSONL fallback catches it from
+    there. Returns {"session_id", "raw_id", "inserted"} on success."""
     meta = record_meta(rec)
     last_exc: Optional[Exception] = None
     for attempt in (1, 2):
@@ -214,35 +183,29 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> None:
                     bump_turn_count(cur, meta["session_id"])
             conn.commit()
             log_event(
-                "INFO", "db.ingest", "ingest_ok",
+                "INFO", "ingest_api", "ingest_ok",
                 f"attempt {attempt}", session_id=meta["session_id"], raw_id=raw_id,
                 context={"path": meta["path"], "dedupe_key": meta["dedupe_key"],
                          "inserted": inserted, "attempt": attempt},
                 dsn=dsn,
             )
-            return
+            return {"session_id": meta["session_id"], "raw_id": raw_id, "inserted": inserted}
         except psycopg.OperationalError as exc:
             last_exc = exc
             _reset_connection()
-            log_event(
-                "WARNING", "db.ingest", "reconnect", str(exc),
-                session_id=meta["session_id"],
-                context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": attempt},
-                dsn=dsn,
-            )
             continue
         except Exception as exc:
             if conn is not None:
                 conn.rollback()
             log_event(
-                "ERROR", "db.ingest", "ingest_failed", str(exc),
+                "ERROR", "ingest_api", "ingest_failed", str(exc),
                 session_id=meta["session_id"],
                 context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": attempt},
                 dsn=dsn,
             )
             raise
     log_event(
-        "ERROR", "db.ingest", "ingest_failed", str(last_exc),
+        "ERROR", "ingest_api", "ingest_failed", str(last_exc),
         session_id=meta["session_id"],
         context={"path": meta["path"], "dedupe_key": meta["dedupe_key"], "attempt": "exhausted"},
         dsn=dsn,
