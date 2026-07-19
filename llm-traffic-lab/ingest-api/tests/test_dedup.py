@@ -141,3 +141,135 @@ def test_upsert_tool_versions_tolerant_of_reordering(conn):
     with conn.cursor() as cur:
         cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2  # not 4 -- reordering didn't create duplicates
+
+
+def test_append_messages_first_turn_appends_everything_new(conn):
+    raw_id = _insert_raw_stub(conn, "dk-7")
+    incoming = [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    with conn.cursor() as cur:
+        pos, divergence = dedup.append_messages(cur, SESSION, raw_id, incoming)
+    conn.commit()
+    assert divergence is False
+    assert pos == 0
+    with conn.cursor() as cur:
+        cur.execute("select position, role from session_messages where session_id=%s order by position", (SESSION,))
+        assert cur.fetchall() == [(0, "user")]
+
+
+def test_append_messages_second_turn_only_appends_the_new_ones(conn):
+    raw_id_1 = _insert_raw_stub(conn, "dk-8a")
+    raw_id_2 = _insert_raw_stub(conn, "dk-8b")
+    msg0 = {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    msg1 = {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}
+    msg2 = {"role": "user", "content": [{"type": "text", "text": "again"}]}
+    with conn.cursor() as cur:
+        dedup.append_messages(cur, SESSION, raw_id_1, [msg0])
+    conn.commit()
+    with conn.cursor() as cur:
+        dedup.append_response_message(cur, SESSION, raw_id_1, 0, msg1["content"])
+    conn.commit()
+    with conn.cursor() as cur:
+        pos, divergence = dedup.append_messages(cur, SESSION, raw_id_2, [msg0, msg1, msg2])
+    conn.commit()
+    assert divergence is False
+    assert pos == 2
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 3  # msg0, msg1 (response), msg2 -- not duplicated
+
+
+def test_append_messages_detects_divergence(conn):
+    raw_id_1 = _insert_raw_stub(conn, "dk-9a")
+    raw_id_2 = _insert_raw_stub(conn, "dk-9b")
+    msg0 = {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    with conn.cursor() as cur:
+        dedup.append_messages(cur, SESSION, raw_id_1, [msg0])
+    conn.commit()
+    # simulates a /compact: the resent history no longer contains msg0 at all
+    replaced = {"role": "user", "content": [{"type": "text", "text": "continued from a previous conversation..."}]}
+    with conn.cursor() as cur:
+        pos, divergence = dedup.append_messages(cur, SESSION, raw_id_2, [replaced])
+    conn.commit()
+    assert divergence is True
+    assert pos is None
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1  # nothing corrupted -- msg0 untouched, `replaced` not inserted here
+
+
+def test_append_response_message_positions_after_history(conn):
+    raw_id = _insert_raw_stub(conn, "dk-10")
+    with conn.cursor() as cur:
+        pos = dedup.append_response_message(cur, SESSION, raw_id, 0, [{"type": "text", "text": "reply"}])
+    conn.commit()
+    assert pos == 1
+    with conn.cursor() as cur:
+        cur.execute("select position, role from session_messages where session_id=%s and position=1", (SESSION,))
+        assert cur.fetchone() == (1, "assistant")
+
+
+def test_append_response_message_first_turn_positions_at_zero(conn):
+    raw_id = _insert_raw_stub(conn, "dk-11")
+    with conn.cursor() as cur:
+        pos = dedup.append_response_message(cur, SESSION, raw_id, None, [{"type": "text", "text": "reply"}])
+    conn.commit()
+    assert pos == 0
+
+
+def test_round_trip_reconstruction_matches_resent_history(conn):
+    # The linchpin of the whole append-only model (per the design's
+    # Testing section): a turn's reconstructed response, once stored,
+    # must hash-match how the client resends that exact message as
+    # history on the next turn -- verified once already against real
+    # captured data (session e3a95486) during design review; this test
+    # makes it permanent. Synthetic fixture mirroring that real
+    # structure (thinking+signature, tool_use) rather than committing
+    # actual private captured conversation content into the repo.
+    import sse_reconstruct
+    turn1_response = {
+        "sse_events": [
+            {"event": "message_start", "data": {"message": {"id": "msg_rt", "model": "m"}}},
+            {"event": "content_block_start", "data": {"index": 0,
+             "content_block": {"type": "thinking", "thinking": "", "signature": ""}}},
+            {"event": "content_block_delta", "data": {"index": 0,
+             "delta": {"type": "thinking_delta", "thinking": "reasoning"}}},
+            {"event": "content_block_delta", "data": {"index": 0,
+             "delta": {"type": "signature_delta", "signature": "sig123"}}},
+            {"event": "content_block_stop", "data": {"index": 0}},
+            {"event": "content_block_start", "data": {"index": 1,
+             "content_block": {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}}},
+            {"event": "content_block_delta", "data": {"index": 1,
+             "delta": {"type": "input_json_delta", "partial_json": '{"command": "ls"}'}}},
+            {"event": "content_block_stop", "data": {"index": 1}},
+            {"event": "message_delta", "data": {"delta": {"stop_reason": "tool_use"}, "usage": {}}},
+        ]
+    }
+    reconstructed = sse_reconstruct.reconstruct_response(turn1_response)
+
+    # Trim through the exact same public function store.py's ingest() calls
+    # (Task 9) before handing response content to dedup -- this test would
+    # not have caught Task 9's original bug (passing untrimmed content,
+    # signature included) if it used a different trimming path than
+    # production code actually does.
+    import models
+    trimmed_content = models.trim_content_blocks(reconstructed["content"])
+
+    raw_id_1 = _insert_raw_stub(conn, "dk-rt-1")
+    with conn.cursor() as cur:
+        response_pos = dedup.append_response_message(cur, SESSION, raw_id_1, None, trimmed_content)
+    conn.commit()
+
+    # Turn 2 resends that exact assistant message as history (Claude
+    # Code's real behavior) -- same trimming applied on the way in, via
+    # models.parse_record (simulated here directly).
+    resent_message = {"role": "assistant", "content": trimmed_content}
+    raw_id_2 = _insert_raw_stub(conn, "dk-rt-2")
+    with conn.cursor() as cur:
+        pos, divergence = dedup.append_messages(cur, SESSION, raw_id_2, [resent_message])
+    conn.commit()
+
+    assert divergence is False
+    assert pos == response_pos  # matched, not appended again
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1  # confirms it matched rather than duplicated
