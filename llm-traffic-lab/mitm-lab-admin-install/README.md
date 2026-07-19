@@ -27,7 +27,7 @@ sidesteps a possible Anthropic safety block (see below).
    - **macOS**: `bash .claude/skills/mitm-lab-admin/scripts/start-tunnel.sh`
 5. Connect with any Postgres client (e.g. `psql`) to `localhost:15432`,
    database `finops`, user `finops_readonly` — the password is in
-   `admin-config.env` next to this README.
+   `.claude/skills/mitm-lab-admin/admin-config.env`.
 6. When done: `scripts\stop-tunnel.ps1` (Windows) or
    `scripts/stop-tunnel.sh` (macOS).
 
