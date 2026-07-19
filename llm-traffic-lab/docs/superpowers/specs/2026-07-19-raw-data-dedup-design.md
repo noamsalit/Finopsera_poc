@@ -57,10 +57,15 @@ sessions                         (existing table, unchanged)
 
 raw_data                         (existing table, slimmed down)
   id, dedupe_key, account_user, session_id, captured_at, request_id, path
-  data              jsonb null  -- EXISTING column, made nullable. Old rows keep
-                               their verbatim capture untouched (forward-only,
-                               no backfill). New rows leave this null and use
-                               the columns below instead.
+  data              jsonb null  -- EXISTING column (currently `not null` in
+                               attribution/sql/001_schema.sql:21), migration
+                               must run `ALTER TABLE raw_data ALTER COLUMN
+                               data DROP NOT NULL` as part of cutover. Old
+                               rows keep their verbatim capture untouched
+                               (forward-only, no backfill); new rows leave
+                               this null and use the columns below instead.
+                               The existing GIN index on `data` stays
+                               harmless — nulls aren't indexed.
   -- NEW columns:
   request_meta      jsonb   -- KEEP/NICE scalars: model, max_tokens, stream,
                                output_config.effort, context_management.edits,
@@ -79,10 +84,19 @@ raw_data                         (existing table, slimmed down)
 token_counters                    (EXISTING table, already in attribution/sql/001_schema.sql,
                                     currently unpopulated by the live ingest path — this design
                                     finally wires it up instead of adding new typed columns)
-  raw_id (unique), session_id, model, stop_reason, message_id,
+  raw_id (unique), session_id, turn_index, ts, model, stop_reason, message_id,
   input_tokens, output_tokens, thinking_tokens,
   cache_read_tokens, cache_creation_tokens
-  -- populated at step 8 from response usage data, one row per turn
+  -- populated at step 9 from response usage data, one row per turn.
+  -- turn_index populated from sessions.turn_count at time of this turn
+  -- (already tracked/bumped today), not left null pending a later batch
+  -- finalize() step — there is no batch step in the live path.
+  -- ts populated directly from the record's own `ts` field.
+  -- Invariant carried over unchanged from the existing schema comment:
+  -- output_tokens ALREADY INCLUDES thinking_tokens (thinking_tokens is a
+  -- subset, not additive) — matches Anthropic's usage payload shape
+  -- directly. Do not add them together at ingest; that would double-count
+  -- the single most cost-critical field in the schema.
 
 session_system_chunks            (NEW — per-session value history, system[] slots)
   id, session_id, chunk_slot (int, position in the system[] array),
@@ -97,15 +111,19 @@ session_tool_versions            (NEW — per-session value history, tools[] by 
   unique (session_id, tool_name, content_hash)
 
 raw_data_system_refs              (NEW — which chunk-version was active, per turn/slot)
-  raw_id, chunk_slot, content_hash    primary key (raw_id, chunk_slot)
-  foreign key (session_id, chunk_slot, content_hash) references session_system_chunks
+  raw_id, session_id, chunk_slot, content_hash    primary key (raw_id, chunk_slot)
+  -- session_id is denormalized here (also reachable via raw_id -> raw_data.session_id)
+  -- specifically so the composite FK below has columns to reference; also a
+  -- convenient join shortcut for reconstruction queries.
+  foreign key (session_id, chunk_slot, content_hash) references session_system_chunks (session_id, chunk_slot, content_hash)
     -- belt-and-suspenders: correct savepoint scoping (see Ingest algorithm)
     -- already prevents a ref outliving its value row; this FK is a second,
     -- free guarantee of the same thing
 
 raw_data_tool_refs                (NEW — which tool version was active, per turn/tool)
-  raw_id, tool_name, content_hash    primary key (raw_id, tool_name)
-  foreign key (session_id, tool_name, content_hash) references session_tool_versions
+  raw_id, session_id, tool_name, content_hash    primary key (raw_id, tool_name)
+  -- session_id denormalized here for the same reason as raw_data_system_refs above.
+  foreign key (session_id, tool_name, content_hash) references session_tool_versions (session_id, tool_name, content_hash)
 
 session_messages                  (NEW — append-only log, one row per unique message)
   id, session_id, position (0-based, strictly increasing), role,
@@ -149,9 +167,11 @@ Per incoming captured record, in `ingest-api/store.py`:
    genuinely already done. If the row exists but `dedup_complete = false`
    (a prior attempt partially failed, see Fault isolation below), **do
    not skip** — re-drive steps 5-9 against the existing `raw_id`. This is
-   safe: steps 5-7's target tables are unique-constrained, so re-running
-   an already-completed step is a no-op, and it correctly repairs a step
-   that previously failed.
+   safe: steps 5-8's target tables (`session_system_chunks`/
+   `session_tool_versions`/`session_messages`, including the response
+   append in step 8) are all unique-constrained with `ON CONFLICT DO
+   NOTHING`-style idempotency, so re-running an already-completed step is
+   a no-op, and it correctly repairs a step that previously failed.
 4. **Acquire a per-session lock** (`pg_advisory_xact_lock(hashtext(session_id))`)
    before touching any session-scoped state (steps 5-7). Concurrent turns
    on the same session are a real, previously-observed failure mode in
