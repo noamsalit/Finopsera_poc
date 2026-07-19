@@ -18,6 +18,18 @@ services:
     networks:
       - finops-net
     restart: unless-stopped
+    # Docker's default json-file driver has no size cap -- every request
+    # logs a line (see server.py's log_message override), so an unbounded
+    # log grows forever under real production traffic. The durable,
+    # queryable log is the Postgres `logs` table (via store.py's
+    # log_event()); this container log is just an operational/debugging
+    # aid, so bounding it costs nothing. Mirrors the 50MB-total budget
+    # already used for the local client's own rotating log.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
 networks:
   finops-net:

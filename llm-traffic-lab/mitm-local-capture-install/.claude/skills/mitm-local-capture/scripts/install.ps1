@@ -110,7 +110,18 @@ Get-Content (Join-Path $installDir ".mitm-lab\connection.env") | ForEach-Object 
     }
 }
 Set-Location $installDir
-& (Join-Path $installDir "mitmproxy\.venv\Scripts\mitmdump.exe") --mode "local:Claude,claude.exe" -s (Join-Path $installDir "mitmproxy\addon.py")
+# mitmdump's OWN stdout/stderr (startup errors, WinDivert driver failures,
+# addon load errors) is otherwise invisible: the Scheduled Task action runs
+# this with -WindowStyle Hidden, so anything not routed through
+# ingest_client.py's own logging (which only engages once a request is
+# actually captured) would vanish with no way to diagnose a failed start.
+# Mirrors install.sh's launchd StandardOutPath/StandardErrorPath, which
+# already does this on macOS.
+$dataDir = Join-Path $installDir "data"
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+$stdoutLog = Join-Path $dataDir "mitmdump-stdout.log"
+$stderrLog = Join-Path $dataDir "mitmdump-stderr.log"
+& (Join-Path $installDir "mitmproxy\.venv\Scripts\mitmdump.exe") --mode "local:Claude,claude.exe" -s (Join-Path $installDir "mitmproxy\addon.py") 1> $stdoutLog 2> $stderrLog
 '@ | Set-Content -Path $startScriptPath -Encoding ascii
     Write-Host "Wrote $startScriptPath"
 }
