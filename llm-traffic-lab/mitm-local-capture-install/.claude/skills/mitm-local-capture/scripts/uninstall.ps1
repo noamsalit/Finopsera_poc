@@ -4,16 +4,21 @@
 # Task, and removes the installed skill copy -- verifying each removal by
 # re-reading actual system state rather than assuming the command succeeded.
 
+param(
+    [switch]$SkipToTaskRemoval  # internal: used when this script re-launches itself elevated
+)
+
 $ErrorActionPreference = "Stop"
+$ScriptPath = $PSCommandPath
 
 $InstallDir = Join-Path $env:USERPROFILE ".claude\skills\mitm-local-capture"
 $TaskName = "MitmLocalCapture"
 $MitmCaCert = Join-Path $env:USERPROFILE ".mitmproxy\mitmproxy-ca-cert.pem"
 
-$failures = @()
-
-Write-Host "Unregistering Scheduled Task '$TaskName'..."
-if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+function Remove-PersistedTask {
+    if (-not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+        return
+    }
     # If mitmdump is currently running (started via this task), it holds a
     # lock on its own log file inside $InstallDir, which would otherwise make
     # the final Remove-Item below fail. Stopping the task first releases that
@@ -24,9 +29,30 @@ if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     try {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
     } catch {
-        Write-Host "  Unregister-ScheduledTask threw: $($_.Exception.Message)"
+        if ($_.Exception.Message -match "Access is denied") {
+            # The task was registered with -RunLevel Highest (install.ps1),
+            # so removing it needs an elevated caller too -- same self-
+            # elevation pattern install.ps1 uses for Register-ScheduledTask.
+            # The relaunched child re-enters this function already elevated,
+            # so its own Unregister-ScheduledTask call succeeds directly
+            # (no further "Access is denied" branch taken) and returns.
+            Write-Host "  Removing the Scheduled Task needs admin rights -- relaunching elevated (approve the UAC prompt)..."
+            Start-Process -FilePath "powershell.exe" -Verb RunAs -Wait -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$ScriptPath`"", "-SkipToTaskRemoval"
+        } else {
+            Write-Host "  Unregister-ScheduledTask threw: $($_.Exception.Message)"
+        }
     }
 }
+
+if ($SkipToTaskRemoval) {
+    Remove-PersistedTask
+    exit 0
+}
+
+$failures = @()
+
+Write-Host "Unregistering Scheduled Task '$TaskName'..."
+Remove-PersistedTask
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     $failures += "Scheduled Task '$TaskName' still present after Unregister-ScheduledTask."
 } else {
