@@ -30,6 +30,22 @@ schema in `attribution/sql/001_schema.sql`, design in
 `insert_counters` → `finalize()`). Host Python, run manually against
 `data/mitm-subscription.jsonl`, idempotent on `request_id`/`dedupe_key`.
 
+### raw_data dedup (live ingest path)
+
+**Live ingest deduplication (planned → done).** The live ingest path
+(`ingest-api/store.py`) now deduplicates `system`/`tools`/`messages`
+per-session instead of storing verbatim JSON per turn. Content-identical
+blocks are stored once per session, with `raw_data.data` pointing to a
+content hash (`sha256`-derived hex string) instead of the verbatim JSON;
+actual blocks are kept in the `system_chunks`, `tool_versions`, and
+`messages` tables respectively, keyed by content hash. A per-session advisory
+lock serializes ingest and dedup atomically. `token_counters` is now populated
+by the live path (previously dormant), recording the five un-summed token
+counters per turn. This is a forward-only migration — no backfill of
+pre-cutover rows. Full design, system/tool/message hashing, SSE reconstruction,
+dedup ordering, concurrency model, and divergence handling (history mismatch)
+at `docs/superpowers/specs/2026-07-19-raw-data-dedup-design.md`.
+
 **Workers built (items #2, #3, #4, #6 — all standalone, all merged to
 `main`).** Every worker is deliberately lean: pure function or a small class
 with an *injected* client, no DB access, no orchestration concerns. That's
