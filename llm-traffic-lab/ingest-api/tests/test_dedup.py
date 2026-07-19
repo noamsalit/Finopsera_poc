@@ -94,3 +94,50 @@ def test_upsert_system_chunks_detects_a_real_change(conn):
     with conn.cursor() as cur:
         cur.execute("select count(*) from session_system_chunks where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2  # both values preserved, not overwritten
+
+
+def test_upsert_tool_versions_inserts_new_values_once(conn):
+    raw_id = _insert_raw_stub(conn, "dk-4")
+    tools = [{"name": "Bash", "description": "runs bash"}]
+    with conn.cursor() as cur:
+        dedup.upsert_tool_versions(cur, SESSION, raw_id, tools)
+    conn.commit()
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1
+        cur.execute("select count(*) from raw_data_tool_refs where raw_id=%s", (raw_id,))
+        assert cur.fetchone()[0] == 1
+
+
+def test_upsert_tool_versions_reuses_identical_value_across_turns(conn):
+    raw_id_1 = _insert_raw_stub(conn, "dk-5a")
+    raw_id_2 = _insert_raw_stub(conn, "dk-5b")
+    tools = [{"name": "Bash", "description": "runs bash"}]
+    with conn.cursor() as cur:
+        dedup.upsert_tool_versions(cur, SESSION, raw_id_1, tools)
+    conn.commit()
+    with conn.cursor() as cur:
+        dedup.upsert_tool_versions(cur, SESSION, raw_id_2, tools)
+    conn.commit()
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1
+
+
+def test_upsert_tool_versions_tolerant_of_reordering(conn):
+    # Anthropic's own docs confirm tools can be reordered between turns
+    # without semantic change -- keying by name (not array position)
+    # must mean reordering never produces a spurious "new version."
+    raw_id_1 = _insert_raw_stub(conn, "dk-6a")
+    raw_id_2 = _insert_raw_stub(conn, "dk-6b")
+    with conn.cursor() as cur:
+        dedup.upsert_tool_versions(cur, SESSION, raw_id_1,
+            [{"name": "Bash", "description": "b"}, {"name": "Read", "description": "r"}])
+    conn.commit()
+    with conn.cursor() as cur:
+        dedup.upsert_tool_versions(cur, SESSION, raw_id_2,
+            [{"name": "Read", "description": "r"}, {"name": "Bash", "description": "b"}])
+    conn.commit()
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2  # not 4 -- reordering didn't create duplicates
