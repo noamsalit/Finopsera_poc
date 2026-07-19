@@ -1605,11 +1605,21 @@ def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
                     except Exception as exc:
                         log_fn("ERROR", f"response append failed for raw_id={raw_id}: {exc}")
     except Exception as exc:
-        # Catches a failure in acquiring the lock itself (or anything that
-        # escapes the per-step try/excepts above, which shouldn't happen
-        # but must not propagate as an uncaught exception into store.py
-        # either way -- "a turn always gets a row").
+        # Catches a failure in acquiring the lock itself, or -- rarer but
+        # real -- the OUTER transaction's own commit failing (e.g. a
+        # dropped connection at exactly the wrong moment) after `result`
+        # was already populated with positions computed during the (now
+        # rolled-back) transaction. Those positions describe work that no
+        # longer exists in the database, so they must not be trusted:
+        # resetting the whole dict here, WITH divergence_detected forced
+        # to True (not False), routes store.py into the same
+        # already-tested inline-fallback path real divergence uses --
+        # reusing that path rather than inventing a second one, and
+        # critically avoiding silently losing this turn's content the
+        # same way the missing-fallback bug from the prior review pass
+        # did.
         log_fn("ERROR", f"dedup orchestration failed for session {session_id} raw_id={raw_id}: {exc}")
+        result = {"history_upto_pos": None, "response_msg_pos": None, "divergence_detected": True}
 
     return result
 
@@ -1892,16 +1902,22 @@ def test_ingest_stores_content_inline_when_session_id_missing(dsn):
     result = store.ingest(NO_SESSION_ID_TURN, dsn)
     assert result["session_id"] is None
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
-        cur.execute("select data, dedup_complete from raw_data where dedupe_key=%s",
+        cur.execute("select id, data, dedup_complete from raw_data where dedupe_key=%s",
                      ("req_TEST_NO_SESSION",))
-        data, dedup_complete = cur.fetchone()
+        raw_id, data, dedup_complete = cur.fetchone()
         assert dedup_complete is True
         assert data is not None
         assert data["messages"][0]["content"] == [{"type": "text", "text": "orphan turn"}]
         assert data["response_content"] == [{"type": "text", "text": "ok"}]
-        cur.execute(
-            "delete from raw_data where dedupe_key=%s", ("req_TEST_NO_SESSION",)
-        )
+        # finalize_dedup always writes a token_counters row (raw_id FK,
+        # no cascade in 001_schema.sql) regardless of session_id, and this
+        # row's session_id is NULL so the standard _cleanup(dsn) fixture
+        # (keyed on session_id=SESSION) never touches it -- delete the
+        # referencing rows before the raw_data row itself, or this raises
+        # a foreign-key violation instead of cleaning up.
+        cur.execute("delete from token_counters where raw_id=%s", (raw_id,))
+        cur.execute("delete from logs where raw_id=%s", (raw_id,))
+        cur.execute("delete from raw_data where id=%s", (raw_id,))
         conn.commit()
 
 
@@ -2266,6 +2282,17 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     # accept this turn's messages -- it must still be
                     # stored (inline fallback), never silently dropped.
                     needs_inline_fallback = dedup_result["divergence_detected"]
+                    if dedup_result["divergence_detected"]:
+                        # The design spec requires this logged "at high
+                        # severity with full context" -- without this,
+                        # divergence is silently invisible in the logs
+                        # table even though the content itself is safely
+                        # preserved via the inline fallback below.
+                        _dedup_log(
+                            "WARNING",
+                            f"history divergence detected for raw_id={raw_id} "
+                            f"session_id={meta['session_id']}; stored inline instead of appended",
+                        )
                 else:
                     # No session_id at all -- there is no scope to dedupe
                     # against, so this turn's content can only be stored
@@ -2324,7 +2351,7 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
 - [ ] **Step 4: Run to verify pass**
 
 Run: `cd ingest-api && python -m pytest tests/test_store.py -v`
-Expected: 6 passed
+Expected: 8 passed
 
 - [ ] **Step 5: Run the FULL ingest-api test suite to check for regressions**
 
@@ -2411,48 +2438,71 @@ def test_concurrent_turns_on_one_session_do_not_lose_or_corrupt_messages(dsn):
         t.join()
 
     assert errors == []  # no unique-constraint failure surfaced to the caller
+
+    # What the lock actually guarantees is NOT "both turns cleanly append."
+    # Both threads' incoming requests are built from the SAME pre-existing
+    # 2-message history, each proposing a different "next" message with no
+    # knowledge of the other. Under a working lock, whichever thread runs
+    # second sees the FIRST thread's already-committed new message/response
+    # in `session_messages` when it re-queries -- its own incoming history
+    # no longer matches a full prefix of what's stored, which is a REAL
+    # divergence (not a bug), and it correctly routes through the inline
+    # fallback instead of corrupting the append-only log. So the correct
+    # outcome is: exactly one turn appends cleanly, the other lands in the
+    # inline fallback, neither is lost, nothing is left half-written.
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
-        cur.execute("select position, content::text from session_messages where session_id=%s order by position",
-                     (SESSION,))
-        rows = cur.fetchall()
-        positions = [r[0] for r in rows]
-        all_content = " ".join(r[1] for r in rows)
+        cur.execute(
+            "select dedupe_key, data, dedup_complete, response_msg_pos "
+            "from raw_data where dedupe_key in (%s, %s)",
+            ("req_CONCURRENT_2", "req_CONCURRENT_3"),
+        )
+        by_key = {row[0]: row for row in cur.fetchall()}
+        assert set(by_key) == {"req_CONCURRENT_2", "req_CONCURRENT_3"}  # both rows exist -- neither dropped
 
-        # Contiguity alone is NOT sufficient here: `on conflict (session_id,
-        # position) do nothing` means a lost race silently drops the loser's
-        # write with no exception and no gap in what survives -- the
-        # surviving rows would still look perfectly contiguous. The real
-        # assertion is that BOTH concurrent turns' distinctly-identifiable
-        # content actually made it in, not just that whatever did survive
-        # is well-formed.
-        assert positions == list(range(len(positions)))  # strictly sequential, no gaps or dupes
-        assert "concurrent-2" in all_content and "concurrent-3" in all_content
-        assert "reply-2" in all_content and "reply-3" in all_content
-        assert len(rows) == 6  # 2 from FIRST_TURN's setup + 2 user + 2 response from the concurrent pair
+        clean = [k for k, row in by_key.items() if row[3] is not None]   # response_msg_pos set
+        fallback = [k for k, row in by_key.items() if row[3] is None]    # routed to inline fallback
 
-        # Also confirm neither turn's own row got stuck with null positions
-        # (which a lost race, absent the fix, could otherwise produce).
-        cur.execute("select response_msg_pos from raw_data where dedupe_key in (%s, %s)",
-                     ("req_CONCURRENT_2", "req_CONCURRENT_3"))
-        assert all(r[0] is not None for r in cur.fetchall())
+        assert len(clean) == 1 and len(fallback) == 1  # exactly one of each -- not both, not neither
+
+        clean_row = by_key[clean[0]]
+        fallback_row = by_key[fallback[0]]
+        assert clean_row[2] is True and fallback_row[2] is True  # both dedup_complete -- "a turn always gets a row"
+        assert clean_row[1] is None       # the clean one used the deduped path, not the fallback column
+        assert fallback_row[1] is not None  # the diverged one's content is recoverable from `data`
+
+        # Divergence was logged, not silently swallowed (see the Task 9
+        # fix requiring divergence to log at WARNING).
+        cur.execute("select count(*) from logs where session_id=%s and event=%s and level='WARNING'",
+                     (SESSION, "dedup_issue"))
+        assert cur.fetchone()[0] >= 1
+
+        # session_messages grew by exactly one user+response pair (the
+        # winner's), not two pairs and not zero.
+        cur.execute("select position from session_messages where session_id=%s order by position", (SESSION,))
+        positions = [r[0] for r in cur.fetchall()]
+        assert positions == [0, 1, 2, 3]  # FIRST_TURN's 2 rows + the one winner's 2 rows
 ```
 
 - [ ] **Step 2: Run it**
 
 Run: `cd ingest-api && python -m pytest tests/test_store.py -v -k concurrent`
-Expected: PASS. This test asserts actual content presence (both
-`concurrent-2`/`concurrent-3` and `reply-2`/`reply-3` must appear, plus
-an exact row count) specifically because contiguous, gap-free positions
-alone do NOT prove nothing was lost — `on conflict (session_id,
-position) do nothing` silently swallows a losing race with no
-exception and no visible gap, so a weaker assertion here would go green
-even with a dropped turn. If Task 8's advisory lock is genuinely held
-for the whole `run_dedup_for_turn` call (a single outer
-`with conn.transaction():` wrapping the lock acquisition and every
-step, per that task's fix), this passes reliably; if the lock were
+Expected: PASS. Under the append-only design, two concurrent turns that
+each propose a *different* next message from the *same* pre-existing
+history are never both a clean append — whichever thread's turn runs
+second, under a correctly-held lock, will see the first thread's
+already-committed message when it re-queries `session_messages`, which
+is a genuine content mismatch (real divergence), not silently missed
+data. So the correct, asserted outcome is exactly one clean append and
+exactly one inline-fallback row, both `raw_data` rows present and
+`dedup_complete`, `session_messages` growing by exactly one
+user+response pair. If Task 8's advisory lock is genuinely held for the
+whole `run_dedup_for_turn` call, this passes reliably. If the lock were
 instead acquired-and-released before the steps it should protect (the
-bug this design review caught), this test would intermittently show a
-missing `concurrent-N`/`reply-N` pair.
+bug the first review pass caught), this test would instead show BOTH
+rows as "clean" (each thread believing it was alone) with one of the two
+turns' actual message content missing from `session_messages` entirely
+— a silent loss that a weaker assertion (e.g. just checking position
+contiguity) would not catch.
 
 - [ ] **Step 3: Run it several times to check for flakiness**
 
@@ -2512,8 +2562,12 @@ def test_compact_style_history_replacement_is_detected_as_divergence_not_corrupt
         # the compacted turn's row still exists (a turn always gets a row)
         cur.execute("select dedup_complete from raw_data where dedupe_key=%s", ("req_TEST_COMPACT",))
         assert cur.fetchone() is not None
-        # and the divergence was logged, not silently ignored
-        cur.execute("select level from logs where session_id=%s and event=%s order by id desc limit 5",
+        # and the divergence was logged at WARNING, not silently ignored
+        # (this is what Task 9's explicit _dedup_log call on
+        # divergence_detected produces -- before that fix, nothing in the
+        # ingest path logged divergence at all, since only step
+        # *exceptions* were logged, and a real divergence isn't one)
+        cur.execute("select level from logs where session_id=%s and event=%s and level='WARNING'",
                      (SESSION, "dedup_issue"))
         assert len(cur.fetchall()) >= 1
 ```
@@ -2638,12 +2692,33 @@ within the *overlapping* range of both lists
 (`match_len < len(stored) and match_len < len(incoming)`), with a
 dedicated repair test.
 
-The original Task 10 concurrency test was also strengthened: it initially
-only asserted position contiguity, which a lost write from
-`on conflict ... do nothing` would satisfy even while silently dropping
-an entire turn's content (no exception, no gap) — it now asserts the
-actual distinct content of both concurrent turns survived, which is
-what the test exists to catch.
+The original Task 10 concurrency test was also strengthened once (asserting
+position contiguity alone, which a lost `on conflict ... do nothing` write
+would satisfy even while silently dropping an entire turn's content) —
+and then a *third* review pass found that strengthened version was itself
+asserting the wrong outcome: it required BOTH concurrent turns to append
+cleanly, but under the append-only design, two turns proposing different
+"next" messages from the same starting history are never both a clean
+append once the lock genuinely serializes them — the second one
+legitimately diverges (its incoming history no longer matches a full
+prefix of what the first one just committed) and correctly routes through
+the inline fallback. The test now asserts that actually-correct outcome:
+exactly one clean append, exactly one inline-fallback row, both `raw_data`
+rows present and complete, the divergence logged, nothing lost or
+half-written. That third pass also found: divergence was never logged
+anywhere in `store.ingest()` despite the design requiring it "at high
+severity with full context" (fixed with an explicit `_dedup_log` call,
+which is also what makes the `/compact` test's log assertion meaningful
+rather than accidentally-passing); the missing-`session_id` test's cleanup
+hit a real foreign-key violation deleting `raw_data` before the
+`token_counters` row that references it; a stale expected-test-count in
+Task 9; and a gap in `run_dedup_for_turn`'s outer exception handler where
+a failure at the outer transaction's own commit (rare, but not
+impossible) could leave `result` holding positions describing work that
+had actually rolled back — fixed by resetting to an all-`None` result with
+`divergence_detected` forced `True`, routing that case through the
+same tested inline-fallback path rather than risking silent loss via a
+different gap.
 
 **Spec coverage:**
 - Data model (all 6 new/modified tables) → Task 1.
