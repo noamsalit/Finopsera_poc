@@ -1,3 +1,5 @@
+import threading
+
 import psycopg
 import pytest
 from psycopg.types.json import Jsonb
@@ -303,3 +305,199 @@ def test_redelivery_after_partial_completion_repairs_rather_than_diverges(dsn):
         assert response_msg_pos == 1    # matches the already-committed response, not re-appended
         cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2   # still just the original 2 rows -- no duplicate insert
+
+
+def test_concurrent_turns_on_one_session_do_not_lose_or_corrupt_messages(dsn):
+    # This codebase has a documented production incident from concurrent
+    # same-session traffic (see store.py's connection-wedge history) --
+    # there was previously no test for it.
+    store.ingest(FIRST_TURN, dsn)
+
+    def make_turn(n):
+        return {
+            "ts": 1782980100.0 + n,
+            "request": {
+                "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
+                "headers": {"x-claude-code-session-id": SESSION},
+                "body": {
+                    "model": "claude-opus-4-8",
+                    "system": [{"type": "text", "text": "instructions"}],
+                    "tools": [{"name": "Bash", "description": "runs bash"}],
+                    "messages": [
+                        {"role": "user", "content": "hello"},
+                        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+                        {"role": "user", "content": f"concurrent-{n}"},
+                    ],
+                    "diagnostics": {"previous_message_id": "msg_1"},
+                },
+            },
+            "response": {
+                "status": 200,
+                "headers": {"request-id": f"req_CONCURRENT_{n}"},
+                "is_stream": False,
+                "body": {"id": f"msg_concurrent_{n}", "content": [{"type": "text", "text": f"reply-{n}"}],
+                          "usage": {"input_tokens": 1, "output_tokens": 1,
+                                    "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+            },
+        }
+
+    errors = []
+
+    def run(n):
+        try:
+            store.ingest(make_turn(n), dsn)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in (2, 3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []  # no unique-constraint failure surfaced to the caller
+
+    # What the lock actually guarantees is NOT "both turns cleanly append."
+    # Both threads' incoming requests are built from the SAME pre-existing
+    # 2-message history, each proposing a different "next" message with no
+    # knowledge of the other. Under a working lock, whichever thread runs
+    # second sees the FIRST thread's already-committed new message/response
+    # in `session_messages` when it re-queries -- its own incoming history
+    # no longer matches a full prefix of what's stored, which is a REAL
+    # divergence (not a bug), and it correctly routes through the inline
+    # fallback instead of corrupting the append-only log. So the correct
+    # outcome is: exactly one turn appends cleanly, the other lands in the
+    # inline fallback, neither is lost, nothing is left half-written.
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "select dedupe_key, data, dedup_complete, response_msg_pos "
+            "from raw_data where dedupe_key in (%s, %s)",
+            ("req_CONCURRENT_2", "req_CONCURRENT_3"),
+        )
+        by_key = {row[0]: row for row in cur.fetchall()}
+        assert set(by_key) == {"req_CONCURRENT_2", "req_CONCURRENT_3"}  # both rows exist -- neither dropped
+
+        clean = [k for k, row in by_key.items() if row[3] is not None]   # response_msg_pos set
+        fallback = [k for k, row in by_key.items() if row[3] is None]    # routed to inline fallback
+
+        assert len(clean) == 1 and len(fallback) == 1  # exactly one of each -- not both, not neither
+
+        clean_row = by_key[clean[0]]
+        fallback_row = by_key[fallback[0]]
+        assert clean_row[2] is True and fallback_row[2] is True  # both dedup_complete -- "a turn always gets a row"
+        assert clean_row[1] is None       # the clean one used the deduped path, not the fallback column
+        assert fallback_row[1] is not None  # the diverged one's content is recoverable from `data`
+
+        # Divergence was logged, not silently swallowed (see the Task 9
+        # fix requiring divergence to log at WARNING).
+        cur.execute("select count(*) from logs where session_id=%s and event=%s and level='WARNING'",
+                     (SESSION, "dedup_issue"))
+        assert cur.fetchone()[0] >= 1
+
+        # session_messages grew by exactly one user+response pair (the
+        # winner's), not two pairs and not zero.
+        cur.execute("select position from session_messages where session_id=%s order by position", (SESSION,))
+        positions = [r[0] for r in cur.fetchall()]
+        assert positions == [0, 1, 2, 3]  # FIRST_TURN's 2 rows + the one winner's 2 rows
+
+
+def test_compact_style_history_replacement_is_detected_as_divergence_not_corruption(dsn):
+    # Mirrors the real shape found in session f0e70a23 during design
+    # review: a compaction fully replaces messages[] rather than
+    # editing/truncating it in place -- none of the prior turn's
+    # messages survive into the post-compact history.
+    store.ingest(FIRST_TURN, dsn)
+    store.ingest(SECOND_TURN, dsn)
+
+    compacted_turn = {
+        "ts": 1782980200.0,
+        "request": {
+            "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages",
+            "headers": {"x-claude-code-session-id": SESSION},
+            "body": {
+                "model": "claude-opus-4-8",
+                "system": [{"type": "text", "text": "instructions"}],
+                "tools": [{"name": "Bash", "description": "runs bash"}],
+                "messages": [
+                    {"role": "user", "content": "CLAUDE.md context"},
+                    {"role": "user", "content": "This session is being continued from a previous conversation..."},
+                ],
+                # no previous_message_id -- matches the real observed shape
+            },
+        },
+        "response": {
+            "status": 200,
+            "headers": {"request-id": "req_TEST_COMPACT"},
+            "is_stream": False,
+            "body": {"id": "msg_compact", "content": [{"type": "text", "text": "continuing..."}],
+                      "usage": {"input_tokens": 1, "output_tokens": 1,
+                                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}},
+        },
+    }
+    store.ingest(compacted_turn, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        # the pre-compact messages are untouched, not corrupted or overwritten
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        count_before_response = cur.fetchone()[0]
+        assert count_before_response == 4  # from FIRST_TURN + SECOND_TURN only
+        # the compacted turn's row still exists (a turn always gets a row)
+        cur.execute("select dedup_complete from raw_data where dedupe_key=%s", ("req_TEST_COMPACT",))
+        assert cur.fetchone() is not None
+        # and the divergence was logged at WARNING, not silently ignored
+        # (this is what Task 9's explicit _dedup_log call on
+        # divergence_detected produces -- before that fix, nothing in the
+        # ingest path logged divergence at all, since only step
+        # *exceptions* were logged, and a real divergence isn't one)
+        cur.execute("select level from logs where session_id=%s and event=%s and level='WARNING'",
+                     (SESSION, "dedup_issue"))
+        assert len(cur.fetchall()) >= 1
+
+        # The whole point of Task 9's review finding: this is the first
+        # test exercising a TRUE end-to-end divergence through
+        # store.ingest() (not just adjacent non-divergent redelivery, and
+        # not just unit-level dedup.append_messages divergence). Confirm
+        # the compacted turn's own content is actually recoverable via
+        # the inline fallback -- not just that a row exists.
+        cur.execute("select data from raw_data where dedupe_key=%s", ("req_TEST_COMPACT",))
+        data = cur.fetchone()[0]
+        assert data is not None
+        assert data["messages"][0]["content"] == [{"type": "text", "text": "CLAUDE.md context"}]
+        assert data["messages"][1]["content"] == [
+            {"type": "text", "text": "This session is being continued from a previous conversation..."}
+        ]
+        assert data["response_content"] == [{"type": "text", "text": "continuing..."}]
+
+
+def test_repeated_turns_do_not_grow_dedup_tables_linearly(dsn):
+    # The concrete proof this redesign achieves its goal: a third turn
+    # reusing the same system/tools content adds no new value rows,
+    # only cheap per-turn refs -- unlike the old verbatim-per-turn
+    # storage, where turn 5 of a real session was 99.9% duplicate bytes.
+    store.ingest(FIRST_TURN, dsn)
+    store.ingest(SECOND_TURN, dsn)
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select count(*) from session_system_chunks where session_id=%s", (SESSION,))
+        chunk_rows_after_two_turns = cur.fetchone()[0]
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        tool_rows_after_two_turns = cur.fetchone()[0]
+
+    third_turn = dict(SECOND_TURN)
+    third_turn["ts"] = 1782980300.0
+    third_turn["request"] = dict(SECOND_TURN["request"])
+    third_turn["request"]["body"] = dict(SECOND_TURN["request"]["body"])
+    third_turn["request"]["body"]["messages"] = SECOND_TURN["request"]["body"]["messages"] + [
+        {"role": "assistant", "content": [{"type": "text", "text": "hi again"}]},
+        {"role": "user", "content": "third message"},
+    ]
+    third_turn["response"] = dict(SECOND_TURN["response"])
+    third_turn["response"]["headers"] = {"request-id": "req_TEST_THIRD"}
+    third_turn["response"]["body"] = dict(SECOND_TURN["response"]["body"])
+    third_turn["response"]["body"]["id"] = "msg_3"
+
+    store.ingest(third_turn, dsn)
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select count(*) from session_system_chunks where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == chunk_rows_after_two_turns  # unchanged -- identical content reused
+        cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == tool_rows_after_two_turns  # unchanged
