@@ -953,9 +953,14 @@ def write_turn_finding(cur, raw_id, session_id, worker_name, target, result) -> 
 
 
 def write_passthrough_classification(cur, raw_id, session_id, worker_name, result) -> None:
+    # jsonb_build_object is declared variadic "any" -- psycopg3's extended
+    # query protocol can't infer a bare %s placeholder's type for it
+    # (raises IndeterminateDatatype), confirmed against the real DB.
+    # Casting the key param to ::text resolves it; the value param already
+    # has an explicit ::jsonb cast.
     cur.execute(
         """insert into turn_classification (raw_id, session_id, classification)
-           values (%s, %s, jsonb_build_object(%s, %s::jsonb))
+           values (%s, %s, jsonb_build_object(%s::text, %s::jsonb))
            on conflict (raw_id) do update
            set classification = coalesce(turn_classification.classification, '{}'::jsonb) || excluded.classification""",
         (raw_id, session_id, worker_name, Jsonb(result)),

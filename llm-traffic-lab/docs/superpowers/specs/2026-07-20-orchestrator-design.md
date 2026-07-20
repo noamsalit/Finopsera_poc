@@ -464,10 +464,14 @@ with a jsonb merge — safe regardless of which worker runs first, since
 `||` is additive across distinct keys:
 ```sql
 insert into turn_classification (raw_id, session_id, classification)
-values (%(raw_id)s, %(session_id)s, jsonb_build_object(%(worker_name)s, %(result)s::jsonb))
+values (%(raw_id)s, %(session_id)s, jsonb_build_object(%(worker_name)s::text, %(result)s::jsonb))
 on conflict (raw_id) do update
 set classification = coalesce(turn_classification.classification, '{}'::jsonb) || excluded.classification;
 ```
+(The `::text` cast on the key is required against psycopg3: `jsonb_build_object`
+is declared `variadic "any"`, and the extended query protocol cannot infer
+a bare parameter's type for it — confirmed empirically as `IndeterminateDatatype`
+against the real DB. Caught during implementation, not during design review.)
 
 **`sessions.task_ids`** — cumulative across the whole session, written by
 two workers (`ticket_id_regex`, `ticket_correlator_llm`), and read by
