@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 
 import store
+from orchestrator.pool import start_worker_pool
 
 INGEST_TOKEN = os.environ.get("INGEST_TOKEN", "")
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", 5 * 1024 * 1024))  # 5 MB
@@ -177,5 +178,6 @@ def make_server() -> TLSThreadingHTTPServer:
 
 if __name__ == "__main__":
     httpd = make_server()
+    start_worker_pool()
     logging.info("ingest API listening on 0.0.0.0:%d (TLS)", LISTEN_PORT)
     httpd.serve_forever()
