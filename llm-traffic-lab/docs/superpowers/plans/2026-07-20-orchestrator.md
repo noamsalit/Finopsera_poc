@@ -1802,6 +1802,28 @@ Add the credential volume alongside the existing `certs`/`logs` mounts:
       - ./ingest-api/claude-cli-credentials:/root/.claude
 ```
 
+**Addendum (post-implementation, found during live deployment):** the
+`environment:` block also needs `env_file: - .env`, so `TICKET_ID_REGEX`,
+`JIRA_URL`/`JIRA_USER`/`JIRA_API_TOKEN`/`JIRA_STATUSES`,
+`ORCHESTRATOR_ENABLED`, and `CLAUDE_CODE_OAUTH_TOKEN` actually reach the
+container. This was missing entirely from the original plan — none of
+these ever reached the container until this was added. Do NOT list them as
+`environment:` entries with a `${VAR:-}` default instead: that sets the
+var to a present-but-empty string even when truly unset in `.env`, and
+`get_jira_fetcher()`'s bare `os.environ["JIRA_URL"]` only raises `KeyError`
+(the intended fast-fail path for a misconfigured/unconfigured Jira worker)
+when the var is genuinely absent — an empty string doesn't raise, and gets
+passed straight to the `jira` SDK, which silently falls back to its own
+hardcoded `localhost:2990` and retries for real, stalling that worker (and
+every worker after it in the same turn, since `ACTIVE_WORKERS` runs
+sequentially) for minutes. `env_file` only forwards vars actually present
+in the file, so this is the fix:
+```yaml
+    env_file:
+      - .env
+```
+placed right before the existing `environment:` block.
+
 - [ ] **Step 3: Add `jira` to requirements**
 
 In `llm-traffic-lab/ingest-api/requirements.txt`, add:

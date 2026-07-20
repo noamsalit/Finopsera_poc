@@ -10,6 +10,19 @@ services:
       dockerfile: ingest-api/Dockerfile
     ports:
       - "${INGEST_BIND:-127.0.0.1}:8090:8090"
+    # env_file forwards only vars actually present in .env (TICKET_ID_REGEX,
+    # JIRA_URL/JIRA_USER/JIRA_API_TOKEN/JIRA_STATUSES, ORCHESTRATOR_ENABLED,
+    # CLAUDE_CODE_OAUTH_TOKEN) -- unlike an `environment:` entry using
+    # ${VAR:-}, which sets the var to a present-but-empty string even when
+    # unset in .env. That distinction matters: get_jira_fetcher() does
+    # os.environ["JIRA_URL"] (bare access, expects KeyError if truly
+    # unset), and a present-but-empty value doesn't raise -- it gets passed
+    # to the `jira` SDK, which silently defaults to its own hardcoded
+    # localhost:2990 and retries for real, stalling that worker (and every
+    # worker after it in the same turn, since they run sequentially) for
+    # minutes. Caught during live deployment, not in any prior review.
+    env_file:
+      - .env
     environment:
       - INGEST_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
       - INGEST_TOKEN=${INGEST_TOKEN}
