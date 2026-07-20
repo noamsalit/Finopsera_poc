@@ -1,0 +1,8 @@
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/tests
+**/logs
+data/
+mitm-lab-admin-install/
+mitm-local-capture-install/

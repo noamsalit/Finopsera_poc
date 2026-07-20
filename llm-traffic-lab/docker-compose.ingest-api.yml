@@ -5,7 +5,9 @@
 # on that VM instead, since this service is meant to be genuinely public.
 services:
   ingest-api:
-    build: ./ingest-api
+    build:
+      context: .
+      dockerfile: ingest-api/Dockerfile
     ports:
       - "${INGEST_BIND:-127.0.0.1}:8090:8090"
     environment:
@@ -16,6 +18,7 @@ services:
     volumes:
       - ./ingest-api/certs:/certs:ro
       - ./ingest-api/logs:/app/logs
+      - ./ingest-api/claude-cli-credentials:/root/.claude
     networks:
       - finops-net
     restart: unless-stopped
