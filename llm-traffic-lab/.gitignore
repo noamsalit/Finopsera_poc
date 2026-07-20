@@ -11,6 +11,7 @@ mitmproxy/certs/*
 !mitmproxy/certs/.gitkeep
 .mitm-lab/
 ingest-api/certs/
+ingest-api/claude-cli-credentials/
 ingest-api-remote/certs/
 .hetzner-lab/
 .superpowers/
