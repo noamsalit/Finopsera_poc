@@ -89,3 +89,72 @@ def test_reconstructs_empty_response_gracefully():
         "id": None, "model": None, "content": [], "stop_reason": None,
         "usage": None, "diagnostics": None,
     }
+
+
+def test_malformed_string_data_on_content_block_delta_does_not_raise():
+    # Review finding I2: the mitmproxy addon deliberately emits a raw
+    # string for `data` when an SSE `data:` line isn't valid JSON (e.g. a
+    # truncated/partial flush). `.get(...)` on a string would raise
+    # AttributeError -- the malformed event must be skipped, not crash
+    # the whole reconstruction.
+    response = {
+        "sse_events": [
+            {"event": "message_start", "data": {"message": {"id": "msg_5", "model": "m"}}},
+            {"event": "content_block_start", "data": {"index": 0,
+             "content_block": {"type": "text", "text": ""}}},
+            {"event": "content_block_delta", "data": {"index": 0,
+             "delta": {"type": "text_delta", "text": "hel"}}},
+            # malformed: data is a raw string, not a dict (truncated flush)
+            {"event": "content_block_delta", "data": "not-json-truncated-flush"},
+            {"event": "content_block_delta", "data": {"index": 0,
+             "delta": {"type": "text_delta", "text": "lo"}}},
+            {"event": "message_delta", "data": {"delta": {"stop_reason": "end_turn"}, "usage": {}}},
+        ]
+    }
+    result = sse_reconstruct.reconstruct_response(response)
+    assert result["id"] == "msg_5"
+    # the malformed event contributed nothing, but the surrounding valid
+    # deltas still accumulated correctly
+    assert result["content"] == [{"type": "text", "text": "hello"}]
+    assert result["stop_reason"] == "end_turn"
+
+
+def test_truncated_input_json_delta_yields_empty_input_not_a_raise():
+    # Review finding I2: json.loads on accumulated input_json_delta
+    # partial JSON raises if the stream was truncated/cancelled
+    # mid-tool-call. Must degrade to input={} rather than raising.
+    response = {
+        "sse_events": [
+            {"event": "message_start", "data": {"message": {"id": "msg_6", "model": "m"}}},
+            {"event": "content_block_start", "data": {"index": 0,
+             "content_block": {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}}},
+            {"event": "content_block_delta", "data": {"index": 0,
+             "delta": {"type": "input_json_delta", "partial_json": '{"command": "l'}}},
+            # stream cut off here -- partial_json never forms valid JSON
+            {"event": "message_delta", "data": {"delta": {"stop_reason": "tool_use"}, "usage": {}}},
+        ]
+    }
+    result = sse_reconstruct.reconstruct_response(response)
+    assert result["content"] == [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]
+
+
+def test_content_block_start_missing_index_is_skipped_other_blocks_reconstruct():
+    # Review finding I2: data["index"] raises KeyError if a malformed
+    # content_block_start/content_block_delta event is missing the
+    # `index` key. Must skip that event, not crash the whole response --
+    # and other, well-formed blocks must still reconstruct normally.
+    response = {
+        "sse_events": [
+            {"event": "message_start", "data": {"message": {"id": "msg_7", "model": "m"}}},
+            # malformed: no "index" key at all
+            {"event": "content_block_start", "data": {"content_block": {"type": "text", "text": ""}}},
+            {"event": "content_block_start", "data": {"index": 0,
+             "content_block": {"type": "text", "text": ""}}},
+            {"event": "content_block_delta", "data": {"index": 0,
+             "delta": {"type": "text_delta", "text": "still works"}}},
+            {"event": "message_delta", "data": {"delta": {"stop_reason": "end_turn"}, "usage": {}}},
+        ]
+    }
+    result = sse_reconstruct.reconstruct_response(response)
+    assert result["content"] == [{"type": "text", "text": "still works"}]
+    assert result["stop_reason"] == "end_turn"

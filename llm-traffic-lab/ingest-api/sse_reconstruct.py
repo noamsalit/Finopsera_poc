@@ -38,6 +38,12 @@ def _reconstruct_from_sse(events: list) -> dict:
 
     for event in events:
         data = event.get("data") or {}
+        if not isinstance(data, dict):
+            # The mitmproxy addon deliberately emits a raw string for
+            # `data` when an SSE `data:` line isn't valid JSON (e.g. a
+            # truncated/partial flush). Nothing in this event is usable --
+            # skip it rather than raising (see review finding I2).
+            continue
         etype = event.get("event")
 
         if etype == "message_start":
@@ -46,10 +52,15 @@ def _reconstruct_from_sse(events: list) -> dict:
             model = message.get("model")
             diagnostics = message.get("diagnostics")
         elif etype == "content_block_start":
-            idx = data["index"]
+            idx = data.get("index")
+            if idx is None:
+                continue
             blocks[idx] = dict(data.get("content_block") or {})
         elif etype == "content_block_delta":
-            idx = data["index"]
+            idx = data.get("index")
+            if idx is None:
+                continue
+            blocks.setdefault(idx, {})
             delta = data.get("delta") or {}
             dtype = delta.get("type")
             if dtype == "text_delta":
@@ -70,7 +81,17 @@ def _reconstruct_from_sse(events: list) -> dict:
                 diagnostics = data.get("diagnostics")
 
     for idx, raw in partial_json.items():
-        blocks[idx]["input"] = json.loads(raw) if raw else {}
+        if idx not in blocks:
+            continue
+        if not raw:
+            blocks[idx]["input"] = {}
+            continue
+        try:
+            blocks[idx]["input"] = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            # Stream truncated/cancelled mid-tool-call, leaving incomplete
+            # JSON -- best-effort reconstruction, not a raise (I2).
+            blocks[idx]["input"] = {}
 
     content = [blocks[i] for i in sorted(blocks.keys())]
 
