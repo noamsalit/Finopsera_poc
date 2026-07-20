@@ -11,12 +11,22 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import threading
 from datetime import datetime, timezone
 from typing import Optional
 
 import psycopg
 from psycopg.types.json import Jsonb
+
+import pathlib
+import sys
+
+_ATTRIBUTION_DIR = pathlib.Path(__file__).resolve().parent.parent / "attribution"
+if str(_ATTRIBUTION_DIR) not in sys.path:
+    sys.path.insert(0, str(_ATTRIBUTION_DIR))
+
+from orchestrator.queue_state import ORCHESTRATOR_QUEUE
 
 import dedup
 import models
@@ -352,6 +362,26 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                         usage,
                     )
                 conn.commit()
+
+                # Enqueue AFTER this commit, not inside the dedup branch above.
+                # Placing it earlier would mean a later failure in this same
+                # block (finalize_dedup or this commit itself) rolls back
+                # dedup_complete while the turn has already been queued and
+                # possibly processed on another connection -- redelivery would
+                # then re-enqueue, double-appending sessions.task_ids (which
+                # has no idempotency guard of its own). Enqueueing only after
+                # dedup_complete is actually committed makes redelivery
+                # short-circuit at the top of ingest() (already_complete=True)
+                # before reaching this point -- i.e. effectively exactly-once.
+                if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
+                    try:
+                        ORCHESTRATOR_QUEUE.put_nowait(raw_id)
+                    except queue.Full:
+                        log_event(
+                            "WARNING", "ingest_api", "orchestrator_queue_full",
+                            f"dropped orchestration for raw_id={raw_id}",
+                            session_id=meta["session_id"], raw_id=raw_id, dsn=dsn,
+                        )
 
             log_event(
                 "INFO", "ingest_api", "ingest_ok",
