@@ -178,6 +178,12 @@ def make_server() -> TLSThreadingHTTPServer:
 
 if __name__ == "__main__":
     httpd = make_server()
-    start_worker_pool()
+    if os.environ.get("ORCHESTRATOR_ENABLED") == "1":
+        start_worker_pool()
+    else:
+        logging.warning(
+            "ORCHESTRATOR_ENABLED != '1' -- orchestrator worker pool NOT started. "
+            "See Task 11's deployment preconditions before enabling."
+        )
     logging.info("ingest API listening on 0.0.0.0:%d (TLS)", LISTEN_PORT)
     httpd.serve_forever()

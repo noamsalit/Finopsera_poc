@@ -1529,12 +1529,25 @@ def start_worker_pool() -> None:
 Run (from `llm-traffic-lab/attribution/`): `pytest orchestrator/tests/test_pool.py -v`
 Expected: 5 passed
 
-- [ ] **Step 5: Wire `start_worker_pool()` into `server.py`**
+- [ ] **Step 5: Wire `start_worker_pool()` into `server.py`, gated behind an env var**
 
 In `llm-traffic-lab/ingest-api/server.py`, add the import near the existing
-`import store` line and the start call right before `serve_forever()`:
+`import store` line and the start call right before `serve_forever()`.
+
+**Addendum (post-implementation, from the final whole-branch review):**
+unconditionally starting the pool means deploying the image *is* enabling
+orchestration -- there's no way to run this container anywhere (including
+for unrelated testing) without also risking the exact silent-amplification
+scenario the spec's "Deployment & Recursion Safety" section warns about, if
+that host ever turns out to be co-located with capture. Task 11's manual
+checklist is supposed to be satisfied *before* the pool is enabled, but an
+unconditional call gives it nothing to gate on. Fix: gate `start_worker_pool()`
+behind `ORCHESTRATOR_ENABLED=1`, defaulting OFF, with Task 11's checklist
+setting it as the final step once the preconditions are verified:
 
 ```python
+import os
+
 import store
 from orchestrator.pool import start_worker_pool
 ```
@@ -1542,7 +1555,13 @@ from orchestrator.pool import start_worker_pool
 ```python
 if __name__ == "__main__":
     httpd = make_server()
-    start_worker_pool()
+    if os.environ.get("ORCHESTRATOR_ENABLED") == "1":
+        start_worker_pool()
+    else:
+        logging.warning(
+            "ORCHESTRATOR_ENABLED != '1' -- orchestrator worker pool NOT started. "
+            "See Task 11's deployment preconditions before enabling."
+        )
     logging.info("ingest API listening on 0.0.0.0:%d (TLS)", LISTEN_PORT)
     httpd.serve_forever()
 ```
@@ -1899,8 +1918,16 @@ true, and not something a code task tries to automate.
   explicitly to the real project's key pattern before this runs against
   live traffic, e.g. `\bPROJ-\d+\b`.
 
+- [ ] **Set `ORCHESTRATOR_ENABLED=1` on the `ingest-api` service — only
+  after every step above is verified.** This is the final step, not one to
+  set alongside the others. The pool does not start without it (defaults
+  OFF per Task 8's addendum); setting it is the explicit signal that this
+  host has actually been confirmed safe, not just configured.
+
 - [ ] **Re-verify after any redeploy** that changes what's colocated on the
-  orchestrator's host — this precondition is not a one-time check.
+  orchestrator's host — this precondition is not a one-time check. If host
+  colocation ever changes, unset `ORCHESTRATOR_ENABLED` before
+  re-verifying, not after.
 
 ---
 
