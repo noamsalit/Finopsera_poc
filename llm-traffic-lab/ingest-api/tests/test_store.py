@@ -2,10 +2,13 @@ import threading
 
 import psycopg
 import pytest
+import queue as queue_module
 from psycopg.types.json import Jsonb
 
 import dedup
 import store
+
+from orchestrator.queue_state import ORCHESTRATOR_QUEUE
 
 SESSION = "TEST-SESSION-INGEST-API"
 
@@ -667,3 +670,58 @@ def test_turn_count_bumps_exactly_once_across_crash_and_redelivery(dsn, monkeypa
         assert cur.fetchone()[0] == 1  # bumped exactly once -- not 0, not 2
         cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2  # redelivery repaired cleanly, no duplicate rows
+
+
+def _drain_queue():
+    drained = []
+    while True:
+        try:
+            drained.append(ORCHESTRATOR_QUEUE.get_nowait())
+        except queue_module.Empty:
+            break
+    return drained
+
+
+def test_ingest_enqueues_raw_id_for_a_real_message_call(dsn):
+    _drain_queue()
+    result = store.ingest(FIRST_TURN, dsn)
+    assert _drain_queue() == [result["raw_id"]]
+
+
+def test_ingest_does_not_enqueue_when_dedup_complete_never_commits(dsn, monkeypatch):
+    _drain_queue()
+    original_finalize = store.finalize_dedup
+    calls = {"n": 0}
+
+    def _finalize_then_raise(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated crash before commit")
+        return original_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(store, "finalize_dedup", _finalize_then_raise)
+
+    with pytest.raises(RuntimeError):
+        store.ingest(FIRST_TURN, dsn)
+    assert _drain_queue() == []  # crashed before the commit -- must not have enqueued
+
+    monkeypatch.setattr(store, "finalize_dedup", original_finalize)
+    result = store.ingest(FIRST_TURN, dsn)  # redelivery, now succeeds
+    assert _drain_queue() == [result["raw_id"]]  # exactly one enqueue total, not two
+
+
+def test_ingest_does_not_enqueue_for_non_message_call(dsn):
+    non_message_rec = {
+        "ts": 1782980020.0,
+        "request": {
+            "method": "POST", "url": "https://api.anthropic.com/v1/count_tokens",
+            "host": "api.anthropic.com", "path": "/v1/count_tokens",
+            "headers": {"x-claude-code-session-id": SESSION},
+            "body": {"model": "claude-opus-4-8", "messages": [{"role": "user", "content": "hi"}]},
+        },
+        "response": {"status": 200, "headers": {"request-id": "req_TEST_COUNT"}, "is_stream": False,
+                      "body": {"input_tokens": 5}},
+    }
+    _drain_queue()
+    store.ingest(non_message_rec, dsn)
+    assert _drain_queue() == []
