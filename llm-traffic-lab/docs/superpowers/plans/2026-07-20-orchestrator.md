@@ -47,7 +47,7 @@ columns.
 -- Attribution Orchestrator (plan.md item #7) -- see
 -- docs/superpowers/specs/2026-07-20-orchestrator-design.md
 
-create table worker_findings (
+create table if not exists worker_findings (
   id          bigserial primary key,
   raw_id      bigint references raw_data(id),      -- null for session-scoped rows
   session_id  text references sessions(session_id) not null,
@@ -60,14 +60,14 @@ create table worker_findings (
 );
 
 -- turn-scoped: exactly one row per (raw_id, worker_name); never replaced
-create unique index worker_findings_turn_uidx
+create unique index if not exists worker_findings_turn_uidx
   on worker_findings (raw_id, worker_name) where scope = 'turn';
 
 -- session-scoped: exactly one CURRENT row per (session_id, worker_name); replaced on rerun
-create unique index worker_findings_session_uidx
+create unique index if not exists worker_findings_session_uidx
   on worker_findings (session_id, worker_name) where scope = 'session';
 
-create index worker_findings_session_worker_idx
+create index if not exists worker_findings_session_worker_idx
   on worker_findings (session_id, worker_name);
 
 -- turn_classification is now written per-turn by the orchestrator with no
@@ -79,7 +79,7 @@ delete from turn_classification a
 using turn_classification b
 where a.raw_id = b.raw_id and a.id > b.id;
 
-create unique index turn_classification_raw_id_uidx on turn_classification (raw_id);
+create unique index if not exists turn_classification_raw_id_uidx on turn_classification (raw_id);
 
 -- sessions.task_ids is documented in 001_schema.sql as "LIST of task ids"
 -- (a jsonb array). The orchestrator's passthrough write (Task 6) assumes
@@ -201,17 +201,19 @@ def test_queue_raises_full_when_at_capacity():
         pass
 ```
 
-- [ ] **Step 5: Run the test to verify it fails**
+- [ ] **Step 5: Run the tests to verify they pass**
 
-Run (from `llm-traffic-lab/attribution/`): `pytest orchestrator/tests/test_queue_state.py -v`
-Expected: FAIL with `ModuleNotFoundError: No module named 'orchestrator'` (package doesn't exist as a discoverable import yet until Step 1-2 exist on disk — since they're created in this same task, run this AFTER Step 2, and expect it to already PASS; this plan's TDD step order is: test written in Step 4 against code already written in Steps 1-2 is atypical for pure TDD, but scaffolding/leaf-constant modules with no behavior to drive are the documented exception — see writing-plans's Task Right-Sizing note on folding trivial setup into the task it belongs to). Confirm instead by temporarily renaming `queue_state.py` and re-running to see the import fail, then restore it.
-
-- [ ] **Step 6: Run the tests to verify they pass**
+`queue_state.py` is a two-constant leaf module — there's no behavior for a
+red-then-green cycle to drive, so this task skips the usual "verify it
+fails first" step (the documented right-sizing exception for trivial
+scaffolding; see writing-plans's Task Right-Sizing note). The test in
+Step 4 exists to pin the two values `ORCHESTRATOR_QUEUE`/`ORCHESTRATOR_POOL_SIZE`
+so a later accidental change is caught.
 
 Run: `pytest orchestrator/tests/test_queue_state.py -v`
 Expected: 3 passed
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 6: Commit**
 
 ```bash
 git add attribution/orchestrator/__init__.py attribution/orchestrator/queue_state.py \
@@ -405,12 +407,37 @@ git commit -m "feat(orchestrator): add ClaudeCliClient shim over the claude CLI"
 ## Task 4: Jira client construction + candidate TTL cache
 
 **Files:**
+- Create: `llm-traffic-lab/attribution/orchestrator/requirements.txt`
 - Create: `llm-traffic-lab/attribution/orchestrator/jira_client.py`
 - Test: `llm-traffic-lab/attribution/orchestrator/tests/test_jira_client.py`
 
 **Interfaces:**
 - Consumes: `workers.jira_fetcher.JiraFetcher` (existing, unchanged).
 - Produces: `orchestrator.jira_client.get_jira_fetcher() -> JiraFetcher` (lazy singleton — constructing the real Jira SDK client requires env vars and makes a network call, so this must not run at import time) and `orchestrator.jira_client.get_jira_candidates(jira_user, statuses) -> list[dict]` (1-hour TTL cache wrapping `get_jira_fetcher().fetch_candidates(...)`).
+
+- [ ] **Step 0: Add the `jira` dependency to the venv this task's tests run in**
+
+`attribution/.venv` (shared by `workers/`, `loader/`, and now
+`orchestrator/`, per this repo's existing per-package-`requirements.txt`
+convention) does not have the `jira` PyPI package installed. `jira_client.py`
+does `from jira import JIRA` at module scope, and `registry.py` (Task 7)
+imports `jira_client`, so both task's test files would die at collection
+with `ModuleNotFoundError` before any test runs — `patch("orchestrator.jira_client.JIRA")`
+cannot help, since the import has already failed by the time a test body
+runs. `ingest-api/requirements.txt` (the container's dependency list, added
+in Task 10) is a separate venv and does not fix this.
+
+```python
+# llm-traffic-lab/attribution/orchestrator/requirements.txt
+jira>=3.5
+```
+
+Run (from `llm-traffic-lab/attribution/`, Git Bash — forward slashes work
+directly against the Windows venv):
+```bash
+.venv/Scripts/python.exe -m pip install -r orchestrator/requirements.txt
+```
+Expected: `jira` and its dependencies install successfully.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -538,7 +565,7 @@ Expected: 3 passed
 - [ ] **Step 5: Commit**
 
 ```bash
-git add attribution/orchestrator/jira_client.py attribution/orchestrator/tests/test_jira_client.py
+git add attribution/orchestrator/requirements.txt attribution/orchestrator/jira_client.py attribution/orchestrator/tests/test_jira_client.py
 git commit -m "feat(orchestrator): add lazy Jira client and candidate TTL cache"
 ```
 
@@ -755,7 +782,7 @@ git commit -m "feat(orchestrator): extract per-turn pieces and tool_calls from s
 **Interfaces:**
 - Consumes: nothing from earlier orchestrator tasks (plain psycopg cursor operations).
 - Produces:
-  - `orchestrator.findings.write_turn_finding(cur, raw_id, session_id, worker_name, target, result) -> None`
+  - `orchestrator.findings.write_turn_finding(cur, raw_id, session_id, worker_name, target, result) -> bool` — returns `True` if this call actually inserted a new row, `False` if `(raw_id, worker_name)` already had a turn-scoped finding (the `on conflict ... do nothing` fired). `process_turn` (Task 8) uses this to skip the passthrough writes on a repeat call for the same turn/worker, so `process_turn` is idempotent on its own — not solely dependent on `store.py`'s enqueue-after-commit fix (Task 9) never re-delivering.
   - `orchestrator.findings.write_passthrough_classification(cur, raw_id, session_id, worker_name, result) -> None`
   - `orchestrator.findings.write_passthrough_task_ids(cur, session_id, worker_name, new_entries) -> None`
 
@@ -813,25 +840,28 @@ def _seed(cur, raw_id):
     )
 
 
-def test_write_turn_finding_inserts_a_row(conn):
+def test_write_turn_finding_inserts_a_row_and_reports_true(conn):
     with conn.cursor() as cur:
         _seed(cur, 91001)
-        write_turn_finding(cur, 91001, SESSION, "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
+        inserted = write_turn_finding(cur, 91001, SESSION, "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
     conn.commit()
 
+    assert inserted is True
     with conn.cursor() as cur:
         cur.execute("select scope, worker_name, target, result from worker_findings where raw_id=%s", (91001,))
         row = cur.fetchone()
     assert row == ("turn", "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
 
 
-def test_write_turn_finding_is_idempotent_on_conflict(conn):
+def test_write_turn_finding_is_idempotent_on_conflict_and_reports_false(conn):
     with conn.cursor() as cur:
         _seed(cur, 91002)
-        write_turn_finding(cur, 91002, SESSION, "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
-        write_turn_finding(cur, 91002, SESSION, "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
+        first = write_turn_finding(cur, 91002, SESSION, "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
+        second = write_turn_finding(cur, 91002, SESSION, "ticket_id_regex", "task_ids", [{"ticket_id": "X-1"}])
     conn.commit()
 
+    assert first is True
+    assert second is False
     with conn.cursor() as cur:
         cur.execute(
             "select count(*) from worker_findings where raw_id=%s and worker_name=%s",
@@ -911,13 +941,15 @@ worker_findings", "Naive Passthrough Write")."""
 from psycopg.types.json import Jsonb
 
 
-def write_turn_finding(cur, raw_id, session_id, worker_name, target, result) -> None:
+def write_turn_finding(cur, raw_id, session_id, worker_name, target, result) -> bool:
     cur.execute(
         """insert into worker_findings (raw_id, session_id, scope, worker_name, target, result)
            values (%s, %s, 'turn', %s, %s, %s)
-           on conflict (raw_id, worker_name) where scope = 'turn' do nothing""",
+           on conflict (raw_id, worker_name) where scope = 'turn' do nothing
+           returning id""",
         (raw_id, session_id, worker_name, target, Jsonb(result)),
     )
+    return cur.fetchone() is not None
 
 
 def write_passthrough_classification(cur, raw_id, session_id, worker_name, result) -> None:
@@ -990,10 +1022,28 @@ def test_active_workers_cover_all_four_existing_workers():
 
 
 def test_ticket_id_regex_worker_finds_a_ticket(monkeypatch):
-    monkeypatch.setenv("TICKET_ID_REGEX", r"[A-Z]{2,}-\d+")
+    monkeypatch.setenv("TICKET_ID_REGEX", r"\bPROJ-\d+\b")
     worker = registry.TicketIdRegexWorker()
     result = worker.run(pieces=[(1, "fixing PROJ-42 today")], tool_calls=[], session_id="s")
     assert result == [{"ticket_id": "PROJ-42", "count": 1, "first_raw_id": 1}]
+
+
+def test_ticket_id_regex_worker_default_pattern_rejects_embedded_token(monkeypatch):
+    monkeypatch.delenv("TICKET_ID_REGEX", raising=False)
+    worker = registry.TicketIdRegexWorker()
+    # Matches workers/tests/test_ticket_id.py's own word-boundary check:
+    # "SUBPROJ-123X" has no separator on either side, so the \b-anchored
+    # default must not carve "PROJ-123" out of the middle of it. This does
+    # NOT make the default safe against all false positives -- see the
+    # required-env-var note in Task 11: UTF-8/SHA-1/claude-4-shaped tokens
+    # still match a generic key-shaped default, anchored or not, which is
+    # why a real deployment must override TICKET_ID_REGEX with the actual
+    # project key rather than rely on this default.
+    result = worker.run(
+        pieces=[(1, "see SUBPROJ-123X in the logs")],
+        tool_calls=[], session_id="s",
+    )
+    assert result == []
 
 
 def test_tool_use_fingerprint_worker_wraps_the_pure_function():
@@ -1070,7 +1120,13 @@ class TicketIdRegexWorker:
     target = "task_ids"
 
     def __init__(self):
-        pattern = os.environ.get("TICKET_ID_REGEX", r"[A-Z]{2,}-\d+")
+        # Matches the established convention in workers/tests/test_ticket_id.py:
+        # one uppercase letter, 1-9 more uppercase-letter-or-digit characters, a
+        # hyphen, then digits, anchored with \b. This default is a fallback
+        # only -- see Task 11: a real deployment must set TICKET_ID_REGEX to
+        # the actual project key, since a generic pattern (anchored or not)
+        # still matches non-ticket tokens like "UTF-8" or "SHA-1".
+        pattern = os.environ.get("TICKET_ID_REGEX", r"\b[A-Z][A-Z0-9]{1,9}-\d+\b")
         self._patterns = [re.compile(pattern, re.IGNORECASE)]
 
     def run(self, pieces, tool_calls, session_id):
@@ -1121,7 +1177,7 @@ ACTIVE_WORKERS = [
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `pytest orchestrator/tests/test_registry.py -v`
-Expected: 7 passed
+Expected: 8 passed
 
 - [ ] **Step 5: Commit**
 
@@ -1304,12 +1360,61 @@ def test_process_turn_is_idempotent_across_worker_findings_and_task_ids(dsn, mon
         cur.execute("select task_ids from sessions where session_id=%s", (SESSION,))
         task_ids = cur.fetchone()[0]
     assert finding_count == 1
-    assert task_ids == {"ticket_id_regex": [{"ticket_id": "PROJ-1"}, {"ticket_id": "PROJ-1"}]}
-    # NOTE: worker_findings correctly stays at 1 row (turn-scoped idempotency).
-    # task_ids double-appends because process_turn itself has no dedup -- this
-    # is expected: idempotency for redelivery is store.ingest()'s job (Task 9's
-    # enqueue-after-commit fix), not process_turn's. This test documents that
-    # boundary rather than asserting task_ids is idempotent on its own.
+    # process_turn is idempotent on its own: write_turn_finding's on-conflict
+    # signals (via its bool return, Task 6) that this (raw_id, worker_name)
+    # pair was already recorded, so the second call skips the task_ids
+    # passthrough write entirely -- the ticket ID appears exactly once, not
+    # twice. This matches the spec's Testing Approach and this plan's Global
+    # Constraints ("every DB write from the orchestrator package must be
+    # idempotent under redelivery"); it does not depend on store.py's
+    # enqueue-after-commit fix (Task 9) to hold.
+    assert task_ids == {"ticket_id_regex": [{"ticket_id": "PROJ-1"}]}
+
+
+class _NullNameWorker:
+    """Server-side failure: worker_name is NOT NULL in worker_findings, so
+    this INSERT is rejected by Postgres itself (a NotNullViolation) and
+    leaves the connection's transaction aborted (INERROR). A client-side
+    failure -- e.g. a non-JSON-serializable result blowing up inside
+    Jsonb's dumper, in Python, before any bytes reach the server -- never
+    aborts the transaction (confirmed empirically: transaction_status stays
+    INTRANS and the next statement succeeds). A test built on a
+    client-side failure would pass identically with or without the
+    rollback fix below, so this worker exists specifically to trigger the
+    server-side kind."""
+    name = None
+    target = "task_ids"
+
+    def run(self, pieces, tool_calls, session_id):
+        return [{"ticket_id": "PROJ-1"}]
+
+
+def test_process_turn_recovers_after_a_write_failure_via_rollback(dsn, monkeypatch):
+    conn = store.get_connection(dsn)
+    with conn.cursor() as cur:
+        _seed_turn_with_text(cur, 92005, "hello world")
+        _seed_turn_with_text(cur, 92006, "hello again")
+    conn.commit()
+
+    monkeypatch.setattr(registry, "ACTIVE_WORKERS", [_NullNameWorker()])
+    pool.process_turn(92005)  # write fails server-side -- must not leave conn in an aborted transaction
+
+    ok = _FakeWorker("ok_worker", "classification", result=[{"bucket": "research", "confidence": 1.0}])
+    monkeypatch.setattr(registry, "ACTIVE_WORKERS", [ok])
+    pool.process_turn(92006)  # same thread-local connection as above -- must still succeed
+
+    with conn.cursor() as cur:
+        # This log row is the load-bearing assertion, not the worker_findings
+        # one below: log_event reuses this same thread-local connection, so
+        # if the rollback above were missing, log_event's own insert would
+        # also fail (InFailedSqlTransaction) and get silently swallowed into
+        # logging.warning -- this row would simply not exist.
+        cur.execute(
+            "select event from logs where raw_id=%s and event=%s", (92005, "orchestrator_worker_failed"),
+        )
+        assert cur.fetchone() is not None
+        cur.execute("select worker_name from worker_findings where raw_id=%s", (92006,))
+        assert cur.fetchone() == ("ok_worker",)
 ```
 
 - [ ] **Step 2: Run the tests to verify they fail**
@@ -1337,6 +1442,14 @@ def process_turn(raw_id: int) -> None:
     conn = store.get_connection()
     with conn.cursor() as cur:
         session_id, pieces, tool_calls = context.fetch_turn_context(cur, raw_id)
+    # Commit (there's nothing to roll back -- this was a read) immediately,
+    # rather than leaving this transaction open across every worker call
+    # below. TicketCorrelatorWorker/ActivityClassifierWorker each shell out
+    # to a claude CLI subprocess with a 120s timeout; holding the
+    # connection idle-in-transaction for that long, on all three pool
+    # threads at once, blocks autovacuum on session_messages/raw_data --
+    # the hottest tables in this schema.
+    conn.commit()
 
     if not pieces and not tool_calls:
         store.log_event(
@@ -1349,20 +1462,38 @@ def process_turn(raw_id: int) -> None:
     for worker in registry.ACTIVE_WORKERS:
         try:
             result = worker.run(pieces=pieces, tool_calls=tool_calls, session_id=session_id)
+            with conn.cursor() as cur:
+                inserted = findings.write_turn_finding(cur, raw_id, session_id, worker.name, worker.target, result)
+                # Only run the passthrough write when write_turn_finding actually
+                # inserted a new row. This is what makes process_turn idempotent
+                # on repeated calls for the same (raw_id, worker) pair -- not just
+                # store.py's enqueue-after-commit fix (which prevents most
+                # redelivery from reaching here at all, but process_turn should
+                # not depend on that alone per this plan's Global Constraints).
+                if inserted:
+                    if worker.target == "classification":
+                        findings.write_passthrough_classification(cur, raw_id, session_id, worker.name, result)
+                    else:
+                        findings.write_passthrough_task_ids(cur, session_id, worker.name, result)
+            conn.commit()
         except Exception as exc:
+            # A failure anywhere in this worker's block -- run() itself, or
+            # either write below it -- leaves this connection's transaction
+            # aborted (psycopg3 raises InFailedSqlTransaction on every
+            # subsequent statement until a rollback). Roll back before
+            # log_event, which reuses this same thread-local connection
+            # (store.get_connection()) -- without it, log_event's own
+            # insert would also fail and get silently swallowed into
+            # logging.warning (store.py's own log_event catches broadly),
+            # so nothing would land in the logs table at all. This mirrors
+            # store.py:ingest()'s own except handler, which does the same
+            # rollback-before-log_event for the same reason.
+            conn.rollback()
             store.log_event(
                 "ERROR", "ingest_api", "orchestrator_worker_failed", str(exc),
                 session_id=session_id, raw_id=raw_id, context={"worker_name": worker.name},
             )
             continue
-
-        with conn.cursor() as cur:
-            findings.write_turn_finding(cur, raw_id, session_id, worker.name, worker.target, result)
-            if worker.target == "classification":
-                findings.write_passthrough_classification(cur, raw_id, session_id, worker.name, result)
-            else:
-                findings.write_passthrough_task_ids(cur, session_id, worker.name, result)
-        conn.commit()
 
 
 def _worker_loop() -> None:
@@ -1371,6 +1502,15 @@ def _worker_loop() -> None:
         try:
             process_turn(raw_id)
         except Exception as exc:
+            # Anything that escapes process_turn entirely (e.g. fetch_turn_context
+            # itself raising, before the per-worker try/except is even reached)
+            # can still leave this thread's connection aborted. Roll back before
+            # log_event for the same reason as above -- and swallow a rollback
+            # failure itself, since the connection may already be unusable.
+            try:
+                store.get_connection().rollback()
+            except Exception:
+                pass
             store.log_event("ERROR", "ingest_api", "orchestrator_turn_failed", str(exc), raw_id=raw_id)
 
 
@@ -1382,7 +1522,7 @@ def start_worker_pool() -> None:
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run (from `llm-traffic-lab/attribution/`): `pytest orchestrator/tests/test_pool.py -v`
-Expected: 4 passed
+Expected: 5 passed
 
 - [ ] **Step 5: Wire `start_worker_pool()` into `server.py`**
 
@@ -1484,7 +1624,7 @@ def test_ingest_does_not_enqueue_when_dedup_complete_never_commits(dsn, monkeypa
     assert _drain_queue() == [result["raw_id"]]  # exactly one enqueue total, not two
 
 
-def test_ingest_does_not_enqueue_for_non_message_call():
+def test_ingest_does_not_enqueue_for_non_message_call(dsn):
     non_message_rec = {
         "ts": 1782980020.0,
         "request": {
@@ -1497,7 +1637,7 @@ def test_ingest_does_not_enqueue_for_non_message_call():
                       "body": {"input_tokens": 5}},
     }
     _drain_queue()
-    store.ingest(non_message_rec, store.DEFAULT_DSN)
+    store.ingest(non_message_rec, dsn)
     assert _drain_queue() == []
 ```
 
@@ -1524,6 +1664,16 @@ if str(_ATTRIBUTION_DIR) not in sys.path:
 
 from orchestrator.queue_state import ORCHESTRATOR_QUEUE
 ```
+
+Note: inside the Task 10 container, this shim is a no-op. The Dockerfile's
+flattened `/app/` layout (`COPY ... .`, `COPY attribution/orchestrator/
+orchestrator/`) already puts `store.py` and `orchestrator/` in the same
+directory, which Python adds to `sys.path` automatically when running
+`python server.py` — so `import orchestrator.queue_state` resolves there
+without this shim doing anything (the computed `_ATTRIBUTION_DIR` doesn't
+even exist inside the container). This shim exists only for running
+`ingest-api/`'s tests and `server.py` locally outside the container, where
+`attribution/` really is a separate sibling directory.
 
 Then, in `ingest()`, move the trigger to after the block's own
 `conn.commit()` (the one that follows `finalize_dedup`) — do **not** place
@@ -1688,8 +1838,10 @@ previously-cross-directory imports inside the container).
 
 - [ ] **Step 7: Commit**
 
+Run from `llm-traffic-lab/` (matching every other command in this task —
+all four paths below are relative to that directory):
 ```bash
-git add llm-traffic-lab/.dockerignore docker-compose.ingest-api.yml ingest-api/Dockerfile ingest-api/requirements.txt
+git add .dockerignore docker-compose.ingest-api.yml ingest-api/Dockerfile ingest-api/requirements.txt
 git commit -m "feat(orchestrator): widen ingest-api build context, add claude CLI, fix missing-COPY bug"
 ```
 
@@ -1732,9 +1884,15 @@ true, and not something a code task tries to automate.
   don't prompt for login again.
 
 - [ ] **Set the remaining required env vars** on the `ingest-api` service:
-  `JIRA_URL`, `JIRA_USER`, `JIRA_API_TOKEN` (Task 4), `TICKET_ID_REGEX`
-  (Task 7, optional — has a default), `JIRA_STATUSES` (Task 7, optional —
-  defaults to `"In Progress"`).
+  `JIRA_URL`, `JIRA_USER`, `JIRA_API_TOKEN` (Task 4); `JIRA_STATUSES`
+  (Task 7, optional — defaults to `"In Progress"`).
+  **`TICKET_ID_REGEX` (Task 7) — treat as required, not optional.** It has
+  a code default (`\b[A-Z][A-Z0-9]{1,9}-\d+\b`), but that default is a
+  generic key-shaped pattern with no dedup or filtering downstream — it
+  will match non-ticket tokens (`UTF-8`, `SHA-1`, `claude-4`, etc.) and
+  write them straight into `sessions.task_ids` from turn one. Set it
+  explicitly to the real project's key pattern before this runs against
+  live traffic, e.g. `\bPROJ-\d+\b`.
 
 - [ ] **Re-verify after any redeploy** that changes what's colocated on the
   orchestrator's host — this precondition is not a one-time check.
@@ -1756,7 +1914,36 @@ true, and not something a code task tries to automate.
 - **Type/signature consistency:** `fetch_turn_context(cur, raw_id) ->
   (session_id, pieces, tool_calls)` (Task 5) is called with that exact
   signature and return shape in Task 8's `process_turn`. `write_turn_finding`
-  / `write_passthrough_classification` / `write_passthrough_task_ids`
-  (Task 6) are called with matching argument order and types in Task 8.
-  `ACTIVE_WORKERS` items' `.run(pieces, tool_calls, session_id)` (Task 7)
-  matches exactly how Task 8's `process_turn` calls them.
+  (Task 6) returns `bool`, and Task 8's `process_turn` uses that return
+  value to gate the passthrough writes; `write_passthrough_classification`
+  / `write_passthrough_task_ids` (Task 6) are called with matching argument
+  order and types in Task 8. `ACTIVE_WORKERS` items'
+  `.run(pieces, tool_calls, session_id)` (Task 7) matches exactly how
+  Task 8's `process_turn` calls them.
+- **Idempotency resolved, not just asserted:** an earlier draft of Task 8's
+  idempotency test asserted `sessions.task_ids` double-appends across two
+  `process_turn` calls, defended as "store.py's job, not process_turn's" —
+  this directly contradicted the Global Constraints line above and the
+  spec's own Testing Approach section (which requires `sessions.task_ids`
+  to end up with each ticket ID exactly once after two `process_turn`
+  calls). Resolved by making `write_turn_finding`'s insert result gate the
+  passthrough write (Task 6/8 above), so `process_turn` is idempotent
+  without relying solely on Task 9's enqueue-after-commit fix.
+- **Poisoned-connection fix:** an earlier draft of Task 8's `process_turn`
+  wrapped only `worker.run(...)` in a try/except, leaving the
+  `write_turn_finding`/passthrough block underneath it unprotected. A write
+  failure there (a bad jsonb value, an FK miss) would abort the
+  thread-local connection with no `rollback()` anywhere in `pool.py` —
+  every subsequent turn on that pool thread would then fail with
+  `InFailedSqlTransaction`, and even `store.log_event`'s own write would
+  silently fail into `logging.warning` instead of the `logs` table (same
+  connection, same aborted transaction), so nothing in Postgres would
+  record that orchestration had stopped. Fixed by moving the write block
+  inside the per-worker `try`, adding `conn.rollback()` before `log_event`
+  in both that handler and `_worker_loop`'s outer handler — mirroring
+  `store.py:ingest()`'s own existing `except: conn.rollback()` pattern —
+  and covered by
+  `test_process_turn_recovers_after_a_write_failure_via_rollback`. Also
+  added `conn.commit()` immediately after `fetch_turn_context` returns, so
+  the read-only transaction it opens doesn't sit idle-in-transaction across
+  every worker's up-to-120s CLI subprocess call.

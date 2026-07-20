@@ -789,3 +789,11 @@ Recorded here deliberately, not decided by this design:
    `raw_data.data` (history divergence, no session_id, or non-message-call)
    never get worker findings in this build. Reading that blob's shape to
    analyze these turns too is future work.
+8. **`fetch_turn_context` only extracts `type == "text"` content blocks** —
+   `thinking` blocks and `tool_result.content` are dropped on the floor, so
+   ticket IDs appearing only in command output, file contents, or a fetched
+   Jira page (not in the assistant's own prose) are invisible to
+   `find_ticket_ids`/`TicketCorrelator`. This is a real recall gap for
+   exactly the signal that's cheapest and most reliable to mine. Accepted
+   as a scope choice for this build; widening extraction to those block
+   types is future work, not a bug to fix here.
