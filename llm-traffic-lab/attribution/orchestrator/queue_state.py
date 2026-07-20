@@ -1,14 +1,10 @@
-"""Shared queue and pool-size constants for orchestrator workers.
-
-This module defines the queue and worker-pool size that are used by both
-ingest-api/store.py (when dispatching work) and orchestrator/pool.py
-(when consuming work). Placing them here avoids circular imports between
-those modules.
-
-No dependencies beyond stdlib—this is a leaf constant module.
-"""
-
+"""Leaf module: the orchestration work queue and pool size. No
+dependency on `store` or the rest of `orchestrator` -- this is what lets
+store.py enqueue work without a circular import against the orchestrator
+package that (via pool.py) imports store. See
+docs/superpowers/specs/2026-07-20-orchestrator-design.md's "Module
+boundary" note."""
 import queue
 
-ORCHESTRATOR_QUEUE: queue.Queue = queue.Queue()
-ORCHESTRATOR_POOL_SIZE: int = 4
+ORCHESTRATOR_QUEUE: "queue.Queue[int]" = queue.Queue(maxsize=50)
+ORCHESTRATOR_POOL_SIZE = 3
