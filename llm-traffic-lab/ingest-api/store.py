@@ -274,7 +274,28 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     # session-scoped append-only log couldn't safely
                     # accept this turn's messages -- it must still be
                     # stored (inline fallback), never silently dropped.
-                    needs_inline_fallback = dedup_result["divergence_detected"]
+                    #
+                    # Also fall back when response_msg_pos is still None
+                    # despite no divergence: on every genuinely successful
+                    # dedup completion, append_response_message always
+                    # returns a real integer position. The ONLY ways
+                    # response_msg_pos stays None are (a) the
+                    # message-append step itself failed internally
+                    # (message_step_succeeded stays False in dedup.py), or
+                    # (b) the response-append step itself failed
+                    # internally after a successful message append --
+                    # both are isolated per-step failures caught by
+                    # dedup.py's own inner try/except (logged there, not
+                    # surfaced as divergence_detected), which otherwise
+                    # would leave this turn's content unwritten to BOTH
+                    # session_messages and raw_data.data while
+                    # finalize_dedup still marks dedup_complete=true --
+                    # silently losing it with no redelivery repair
+                    # possible (review finding I3).
+                    needs_inline_fallback = (
+                        dedup_result["divergence_detected"]
+                        or dedup_result["response_msg_pos"] is None
+                    )
                     if dedup_result["divergence_detected"]:
                         # The design spec requires this logged "at high
                         # severity with full context" -- without this,
@@ -307,7 +328,21 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                         insert_inline_fallback(
                             cur, raw_id, parsed["system_chunks"], parsed["tools"],
                             parsed["messages"], trimmed_response_content)
-                    if inserted and is_message_call(meta["path"], meta["status"]):
+                    # Deliberately NOT gated on `inserted`: this whole
+                    # block already only runs inside `if not
+                    # already_complete:`, so a redelivered retry of a row
+                    # that crashed between run_dedup_for_turn's commit and
+                    # this block's own commit (inserted=False on the
+                    # retry, since insert_raw_shell hits `on conflict`)
+                    # still bumps turn_count exactly once here -- on
+                    # whichever attempt actually completes the turn, not
+                    # only when completion and initial insertion happen
+                    # to coincide. Once finalize_dedup below commits
+                    # dedup_complete=true, any FUTURE redelivery finds
+                    # already_complete=True at the top of ingest() and
+                    # skips this whole block, so a normally-completing
+                    # turn still only bumps once, exactly as before.
+                    if is_message_call(meta["path"], meta["status"]):
                         bump_turn_count(cur, meta["session_id"])
                     finalize_dedup(
                         cur, raw_id, meta["session_id"],

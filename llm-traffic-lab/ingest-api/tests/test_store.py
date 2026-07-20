@@ -4,6 +4,7 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
+import dedup
 import store
 
 SESSION = "TEST-SESSION-INGEST-API"
@@ -584,3 +585,85 @@ def test_count_tokens_call_bypasses_dedup_and_does_not_phantom_append(dsn):
         # turn_count only bumps for real message-producing turns
         cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2  # FIRST_TURN + SECOND_TURN only, not the count_tokens call
+
+
+def test_isolated_message_append_failure_falls_back_to_inline_not_silently_lost(dsn, monkeypatch):
+    # Review finding I3: dedup.append_messages can raise internally --
+    # caught by dedup.py's OWN inner try/except (logged there, not
+    # surfaced via divergence_detected, which stays False). Before this
+    # fix, needs_inline_fallback was only ever set from
+    # divergence_detected, so an isolated append_messages failure meant
+    # this turn's content was written to NEITHER session_messages (the
+    # append never happened) NOR raw_data.data (no fallback triggered) --
+    # while finalize_dedup still marked dedup_complete=true, permanently
+    # losing the turn with no redelivery repair possible.
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated append failure")
+
+    monkeypatch.setattr(dedup, "append_messages", _boom)
+
+    result = store.ingest(FIRST_TURN, dsn)
+    assert result["inserted"] is True
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "select data, dedup_complete, response_msg_pos from raw_data where session_id=%s",
+            (SESSION,),
+        )
+        data, dedup_complete, response_msg_pos = cur.fetchone()
+        assert dedup_complete is True  # a turn always gets a row, marked complete
+        assert response_msg_pos is None  # the append never actually happened
+        assert data is not None  # recoverable via inline fallback, not silently lost
+        assert data["messages"][0]["content"] == [{"type": "text", "text": "hello"}]
+        assert data["response_content"] == [{"type": "text", "text": "hi there"}]
+        # the append_messages failure means session_messages never got this turn's rows
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 0
+
+
+def test_turn_count_bumps_exactly_once_across_crash_and_redelivery(dsn, monkeypatch):
+    # Metadata-only finding: simulates a crash between run_dedup_for_turn's
+    # own internal commit (the append-only log work is already durable)
+    # and this raw_data row's own finalize_dedup commit. Before the fix,
+    # `if inserted and is_message_call(...)` meant the redelivered retry
+    # (inserted=False, since insert_raw_shell hits `on conflict`) never
+    # bumped turn_count for a genuine, real message-producing turn being
+    # completed for the first time -- permanently under-counting.
+    calls = []
+    original_finalize = store.finalize_dedup
+
+    def _finalize_wrapper(*args, **kwargs):
+        if not calls:
+            calls.append(1)
+            raise RuntimeError("simulated crash before finalize_dedup's commit")
+        return original_finalize(*args, **kwargs)
+
+    monkeypatch.setattr(store, "finalize_dedup", _finalize_wrapper)
+
+    # First attempt "crashes": RuntimeError is not psycopg.OperationalError,
+    # so ingest()'s retry loop does NOT retry it -- it rolls back (undoing
+    # the in-progress turn_count bump attempt from this same transaction)
+    # and re-raises immediately.
+    with pytest.raises(RuntimeError):
+        store.ingest(FIRST_TURN, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select dedup_complete from raw_data where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] is False  # finalize never committed
+        cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 0  # rolled back, not bumped by the crashed attempt
+        # but the dedup work itself (run_dedup_for_turn's own transaction)
+        # already committed durably before the simulated crash point
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2
+
+    # Real capture client redelivers the exact same record after the crash.
+    store.ingest(FIRST_TURN, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select dedup_complete from raw_data where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] is True
+        cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 1  # bumped exactly once -- not 0, not 2
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2  # redelivery repaired cleanly, no duplicate rows
