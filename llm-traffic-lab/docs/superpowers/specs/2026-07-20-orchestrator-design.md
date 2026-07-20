@@ -48,17 +48,38 @@ fails loudly instead of silently truncating.
 
 **Where this runs:** the orchestrator lives inside `ingest-api`'s existing
 process (see Trigger & Execution Model below), on the remote server that
-also hosts Postgres. This server runs **no local capture mechanism of its
-own** — capture (mitm-local-capture's OS-level `claude.exe` interception, or
-any other capture mode) happens on a separate machine and ships already-
-captured records to this server's `/ingest` endpoint over the network. This
-is a **hard operational invariant this design depends on**, not something
-enforced in code: if a local capture process (`mitmdump --mode
-local:Claude,claude.exe` or equivalent) is ever run on the same host as the
-orchestrator, its own `claude` CLI subprocess calls would be intercepted
-and re-ingested as new sessions/turns — a recursive feedback loop. This must
-stay true operationally; it is called out explicitly here so it isn't
-silently violated by a future deployment change.
+also hosts Postgres. This requires capture and ingest-api to run on
+**separate machines** — capture (mitm-local-capture's OS-level `claude.exe`
+interception, or any other capture mode) on one machine, shipping already-
+captured records over the network to this server's `/ingest` endpoint,
+while the orchestrator's own `claude` CLI calls happen on the other,
+uncaptured machine.
+
+**This is a deployment precondition, not yet a fact about the current
+system — stating it as an already-true invariant in an earlier draft was
+wrong.** Today, `mitmproxy/ingest_client.py` defaults `INGEST_URL` to
+`https://localhost:8090/ingest`, and `docker-compose.ingest-api.yml` binds
+`${INGEST_BIND:-127.0.0.1}` with its own comment noting this is "for
+today's local validation, where this machine stands in for a future real
+VM." That is exactly the co-located configuration that would close the
+recursion loop. `install.ps1` already parameterizes the capture target host,
+so separating them is achievable — but it is a **prerequisite this build
+depends on and must be completed before the worker pool is enabled**, not a
+property the system already has. Concretely, before turning on
+`ORCHESTRATOR_POOL_SIZE` workers on a given host:
+
+1. Confirm capture (`mitmdump`/`mitm-local-capture`) is configured to ship
+   to a *different* host's `/ingest` endpoint, not `localhost`.
+2. On the host that will run the orchestrator, verify no `mitmdump --mode
+   local:...` (or equivalent) process is running — e.g. `Get-Process
+   mitmdump` / `ps aux | grep mitmdump` coming back empty.
+3. Re-verify after any redeploy that changes what's colocated on that host.
+
+Violating this precondition doesn't fail loudly: it produces exponential
+traffic amplification (the CLI's own calls get captured, re-ingested, and
+re-orchestrated, each turn spawning more), not an error message — which is
+exactly why it's written here as an explicit, checkable precondition rather
+than an assumed property.
 
 (An earlier draft of this design proposed stripping `HTTPS_PROXY`/
 `NODE_EXTRA_CA_CERTS` from the CLI subprocess's environment as the guard
@@ -80,7 +101,7 @@ machine's login. This is a manual one-time step (`claude` interactive login,
 run once against the deployed container/host), not something
 `ClaudeCliClient`'s code performs.
 
-## Current Workers → Trigger & Execution Model
+## Trigger & Execution Model
 
 **Trigger:** `ingest-api/store.py`'s `ingest()` already computes
 `already_complete` and, inside `if not already_complete:`, already branches
@@ -93,8 +114,32 @@ already-correct condition — reusing it rather than introducing a new one:
 if not already_complete:
     ...
     if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
-        dedup_result = dedup.run_dedup_for_turn(...)
+        dedup_result = dedup.run_dedup_for_turn(...)   # its own transaction, commits internally
         ...
+    else:
+        ...
+    with conn.cursor() as cur:
+        if needs_inline_fallback:
+            insert_inline_fallback(...)
+        if is_message_call(meta["path"], meta["status"]):
+            bump_turn_count(cur, meta["session_id"])
+        finalize_dedup(...)   # writes dedup_complete=true
+    conn.commit()
+
+    # Enqueue AFTER this commit, not inside the branch above. Placing it
+    # any earlier (e.g. right after run_dedup_for_turn) was an error caught
+    # in review: if finalize_dedup or this commit then failed, ingest()
+    # rolls back and re-raises with dedup_complete still false, but the
+    # turn would already be queued and process_turn would already have run
+    # on its own connection. Redelivery would then find already_complete
+    # still False, re-enter this whole block, and enqueue again --
+    # worker_findings and the turn_classification merge are idempotent, but
+    # the sessions.task_ids append below is not, so that turn's ticket IDs
+    # would land twice. Enqueueing only after dedup_complete is actually
+    # committed makes any future redelivery short-circuit at the top of
+    # ingest() (already_complete=True) before it ever reaches this point --
+    # i.e. effectively exactly-once.
+    if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
         try:
             ORCHESTRATOR_QUEUE.put_nowait(raw_id)
         except queue.Full:
@@ -113,6 +158,11 @@ fixed once, reintroduced. Gating on `not already_complete` (already the
 enclosing block) plus the existing `session_id`/`is_message_call` check
 avoids both that bug and a crash on a session-less turn (`worker_findings.session_id`
 is `not null` with an FK — `process_turn` would fail without this guard).
+
+Reading `session_messages` from a separate connection/thread mid-turn is
+safe: `run_dedup_for_turn` (`dedup.py:174`) wraps its work in one outer
+`with conn.transaction():` that commits atomically on exit, so a worker-pool
+thread can never observe a half-written turn.
 
 **Bounded queue + fixed worker pool, not thread-per-turn.** The earlier
 design spawned a new `threading.Thread` per turn. Combined with
@@ -357,6 +407,17 @@ is what prevents an accidental double-write from silently duplicating rows.
 migration needs a dedupe step (e.g. keep the earliest `id` per `raw_id`,
 delete the rest) before adding the constraint.
 
+**Same category of migration caveat applies to `sessions.task_ids`:**
+`attribution/sql/001_schema.sql` documents it as `-- LIST of task ids
+(filled later)`, i.e. a jsonb *array*. The `jsonb_set` statement in the
+passthrough write below assumes it's an *object* keyed by worker name
+(`{"ticket_id_regex": [...], ...}`) — `jsonb_set` with a text path key
+raises on a jsonb array. This is fine only because the column is empty
+(`null`) everywhere today, so the first write per session establishes the
+object shape cleanly; if any session already has a populated array-shaped
+`task_ids` before this ships, that row needs migrating (or clearing) first,
+same as `turn_classification`'s dedupe step above.
+
 ## Naive Passthrough Write (explicit stopgap, not consolidation)
 
 In addition to `worker_findings`, each worker's result is also dropped,
@@ -417,9 +478,6 @@ CLI) with **zero changes to either worker**.
 
 ```python
 class ClaudeCliClient:
-    def __init__(self, concurrency_limit: int = ORCHESTRATOR_POOL_SIZE):
-        self._semaphore = threading.Semaphore(concurrency_limit)
-
     @property
     def messages(self):
         return self
@@ -432,15 +490,21 @@ class ClaudeCliClient:
             f"{prompt}\n\nRespond with ONLY a single JSON object matching "
             f"this schema, no other text:\n{json.dumps(schema)}"
         )
-        with self._semaphore:
-            completed = subprocess.run(
-                ["claude", "-p", full_prompt, "--output-format", "json", "--model", model],
-                env=_cli_subprocess_env(),
-                capture_output=True, text=True, timeout=120,
-            )
+        completed = subprocess.run(
+            ["claude", "-p", full_prompt, "--output-format", "json", "--model", model],
+            env=_cli_subprocess_env(),
+            capture_output=True, text=True, timeout=120,
+        )
         parsed_output = _extract_and_validate(completed.stdout, output_format)
         return SimpleNamespace(parsed_output=parsed_output)
 ```
+
+No semaphore here — an earlier draft bound one to `ORCHESTRATOR_POOL_SIZE`
+at construction time, but that's a constant imported across module
+boundaries purely to stay in sync with a cap that already exists elsewhere.
+Since the fixed worker pool (Trigger & Execution Model) is the real
+concurrency ceiling — each pool thread calls this at most twice,
+sequentially, per turn — a second cap here has nothing left to bound.
 
 (`json.dumps(schema)` — the earlier draft f-string-interpolated the schema
 dict directly, which renders as a Python repr (`{'type': ..., True}`), not
@@ -458,12 +522,6 @@ schema mismatch, non-zero exit, timeout) returns `None` — the workers
 already treat a `None` `parsed_output` as a refusal/parse-failure and raise
 `ValueError`, so no new error-handling path is needed in this build.
 
-**Concurrency:** the semaphore's limit is tied to `ORCHESTRATOR_POOL_SIZE`
-(the same fixed worker-pool size from Trigger & Execution Model) rather than
-an independently-chosen number — the worker pool is already the real
-concurrency cap, so the semaphore is redundant defense, not a separate
-control surface to tune.
-
 **Known, accepted fidelity gaps** (not solved by this design):
 - `thinking={"type": "adaptive"}` has no CLI flag equivalent — silently
   unused.
@@ -479,9 +537,35 @@ control surface to tune.
 
 ## Container Changes
 
-`ingest-api/Dockerfile` needs Node.js + the `claude` CLI installed, and a
-persisted credential volume for its login session (independent from the
-existing `certs`/`logs` volumes):
+**The build context has to move up first, or this doesn't build at all.**
+`docker-compose.ingest-api.yml` currently has `build: ./ingest-api`, so the
+build context is that directory alone — the orchestrator's whole purpose is
+to import `attribution/workers/*` (and live itself in `attribution/orchestrator/`
+per this design), both of which sit **outside** that context. `COPY
+../attribution/workers ...` is not legal Docker (a build can never reach
+above its own context), and there's no volume mount standing in for it
+either. Compounding this: `tool_use_fingerprint.py` does `from
+workers.activity_classifier import ActivityBucket` — the workers package
+must be importable specifically as top-level `workers`, so it can't be
+flattened into the orchestrator package as a workaround.
+
+The fix is to widen the build context to `llm-traffic-lab/` itself (the
+directory that already contains both `ingest-api/` and `attribution/` as
+siblings) — `docker-compose.ingest-api.yml` already lives there, so
+`context: .` relative to the compose file is exactly this directory:
+
+```yaml
+services:
+  ingest-api:
+    build:
+      context: .
+      dockerfile: ingest-api/Dockerfile
+```
+
+`ingest-api/Dockerfile` then needs Node.js + the `claude` CLI installed, a
+persisted credential volume for its login session, and `COPY` paths updated
+for the wider context (plus the `attribution/workers` → top-level `workers`
+package requirement above):
 
 ```dockerfile
 FROM python:3.12-slim
@@ -493,10 +577,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg \
     && apt-get purge -y curl gnupg && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt .
+COPY ingest-api/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY store.py server.py dedup.py models.py sse_reconstruct.py hashing.py .
-COPY orchestrator/ orchestrator/
+COPY ingest-api/store.py ingest-api/server.py ingest-api/dedup.py \
+     ingest-api/models.py ingest-api/sse_reconstruct.py ingest-api/hashing.py .
+COPY attribution/workers/ workers/
+COPY attribution/orchestrator/ orchestrator/
 CMD ["python", "server.py"]
 ```
 
@@ -507,15 +593,18 @@ for the credential storage path (`/root/.claude` assumed here, since the
 image runs as root with no other user configured — verify against the CLI's
 actual behavior).
 
+`ingest-api/requirements.txt` also needs `jira` added — `JiraFetcher`
+constructs a real Jira SDK client, and the current file (`psycopg[binary]`,
+`pytest`, `pydantic` only) has no such dependency today.
+
 **This also fixes a pre-existing, independent bug**, caught in review:
 `COPY store.py server.py .` in the current Dockerfile never copied
 `dedup.py`/`models.py`/`sse_reconstruct.py`/`hashing.py`, even though
-`store.py` already imports all of them. `docker-compose.ingest-api.yml`
-builds this image directly (`build: ./ingest-api`, no source-mounting
-volume override) — so as currently written, rebuilding this image would
-fail at container startup with `ModuleNotFoundError`. Worth fixing now
-since this Dockerfile is being touched anyway and an orchestrator import
-would only add to the same problem.
+`store.py` already imports all of them — confirmed all four exist and are
+genuinely imported. As currently written, rebuilding this image would fail
+at container startup with `ModuleNotFoundError`, independent of anything
+this design adds. Worth fixing now since this Dockerfile is being touched
+anyway.
 
 `docker-compose.ingest-api.yml` needs a new volume for the credential
 directory:
@@ -577,9 +666,20 @@ DB-writing assertions.
   confident-looking empty finding.
 - Worker-failure isolation: one fake worker raises; assert the others still
   wrote their rows and a `logs` row records the failure.
-- Idempotency: call `process_turn` twice for the same `raw_id`; turn-scoped
-  rows don't duplicate (`on conflict ... do nothing`), session-scoped rows
-  replace (`on conflict ... do update`).
+- Idempotency: call `process_turn` twice for the same `raw_id`; assert
+  **all three** write targets, not just `worker_findings` — turn-scoped
+  `worker_findings` rows don't duplicate (`on conflict ... do nothing`),
+  session-scoped rows replace (`on conflict ... do update`), **and
+  `sessions.task_ids` ends up with each ticket ID appearing exactly once,
+  not twice.** This last assertion is the one that would have caught the
+  enqueue-placement bug described above — a test that only checks
+  `worker_findings` passes even when `sessions.task_ids` is silently
+  double-appending.
+- Enqueue-after-commit regression: directly test that `ingest()` only
+  enqueues once `dedup_complete` is actually committed — e.g. force
+  `finalize_dedup` (or the final `conn.commit()`) to raise on the first
+  call, redeliver the same record, and assert exactly one enqueue happened
+  across both attempts (not one-per-attempt).
 - Concurrent `sessions.task_ids` writes: two turns of the same session
   processed concurrently (e.g. two threads calling the write function at
   once) both land, none lost — proving the atomic `jsonb_set` avoids the
