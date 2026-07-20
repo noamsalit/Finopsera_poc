@@ -188,6 +188,35 @@ for _ in range(ORCHESTRATOR_POOL_SIZE):
     threading.Thread(target=_worker_loop, daemon=True).start()
 ```
 
+**Module boundary, to avoid a circular import.** `store.ingest()` needs to
+reach `ORCHESTRATOR_QUEUE` (to enqueue), but `process_turn`/`_worker_loop`
+need `store.log_event` and `store.get_connection` — a naive "`store`
+imports `orchestrator`, `orchestrator` imports `store`" pairing is a real
+cycle, and whether it actually fails at import time depends on import
+order and whether `from store import X` or `import store` is used where —
+fragile enough that this design picks a shape rather than leaving it to
+whoever implements it:
+
+- `attribution/orchestrator/queue_state.py` — a tiny leaf module holding
+  only `ORCHESTRATOR_QUEUE` and `ORCHESTRATOR_POOL_SIZE` (the code above,
+  minus the thread-starting loop). No dependency on `store` or on the rest
+  of `orchestrator` at all.
+- `store.py` imports only this leaf module (`from orchestrator.queue_state
+  import ORCHESTRATOR_QUEUE`) for its one `put_nowait` call — never
+  imports the rest of `orchestrator`.
+- `attribution/orchestrator/pool.py` holds `_worker_loop` and the
+  thread-starting loop; it imports both `queue_state` (for the queue) and
+  `store` (for `log_event`/`get_connection`) — a one-directional
+  dependency, not a cycle, since `store.py` never imports `pool.py`.
+- `ingest-api/server.py` (the process entrypoint, not `store.py`) is what
+  actually starts the pool — one added line calling
+  `orchestrator.pool.start_worker_pool()` once, before `httpd.serve_forever()`.
+
+This keeps the dependency graph acyclic: `server.py → store.py` (existing),
+`server.py → orchestrator.pool → store.py` (new), and both `store.py` and
+`orchestrator.pool` depend on the leaf `queue_state` module — nothing
+depends back on either of the two things that changed.
+
 `ORCHESTRATOR_POOL_SIZE` long-lived worker threads are created once, at
 process startup — not per turn. Each thread opens its Postgres connection
 once (via the existing `threading.local` pattern) and reuses it for every
@@ -561,6 +590,35 @@ services:
       context: .
       dockerfile: ingest-api/Dockerfile
 ```
+
+**Widening the context makes `llm-traffic-lab/.dockerignore` load-bearing —
+it doesn't exist today, anywhere in the tree, and now needs to.** Without
+it, every build ships the whole directory to the Docker daemon:
+`attribution/.venv` (56M), `ingest-api/.venv` (56M, previously invisible
+to the build since the context was scoped to `./ingest-api` and Docker
+doesn't read `.venv` specially — it's just another directory in the
+context), `data/` (8.7M), plus both install bundles
+(`mitm-lab-admin-install/`, `mitm-local-capture-install/`). This isn't only
+a build-speed concern: `COPY attribution/workers/ workers/` would also drag
+`workers/tests/`, `__pycache__/`, and `workers/requirements.txt` (confirmed
+to be just `pydantic>=2.0`, already covered by `ingest-api/requirements.txt`
+— dead weight, not a missing dependency) into the runtime image as-is,
+since `.dockerignore` patterns apply context-wide, not per-`COPY`.
+
+`llm-traffic-lab/.dockerignore`:
+```
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/tests
+**/logs
+data/
+mitm-lab-admin-install/
+mitm-local-capture-install/
+```
+Written here as the concrete list this design's context-widening requires;
+verify at implementation time whether anything else large and irrelevant to
+the ingest-api image has been added to the tree since.
 
 `ingest-api/Dockerfile` then needs Node.js + the `claude` CLI installed, a
 persisted credential volume for its login session, and `COPY` paths updated
