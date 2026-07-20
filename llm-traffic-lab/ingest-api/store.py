@@ -263,7 +263,7 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     log_event(severity, "ingest_api", "dedup_issue", message,
                               session_id=meta["session_id"], raw_id=raw_id, dsn=dsn)
 
-                if meta["session_id"]:
+                if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
                     dedup_result = dedup.run_dedup_for_turn(
                         conn, meta["session_id"], raw_id,
                         parsed["system_chunks"], parsed["tools"], parsed["messages"],
@@ -287,9 +287,17 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                             f"session_id={meta['session_id']}; stored inline instead of appended",
                         )
                 else:
-                    # No session_id at all -- there is no scope to dedupe
-                    # against, so this turn's content can only be stored
-                    # inline. Not an error case, just a different path.
+                    # Either no session_id at all (no scope to dedupe
+                    # against) or a non-message-call record (count_tokens,
+                    # a non-200 error/retry response, etc.) that still
+                    # carries the session header and a messages[] body but
+                    # is NOT a real conversation turn -- running it through
+                    # the append-only dedup pipeline would insert a phantom
+                    # entry at the next session_messages position and
+                    # silently corrupt/drop the real next turn's append
+                    # (see review finding C1). Both cases fall back to
+                    # inline storage; not an error case, just a different
+                    # path.
                     dedup_result = {"history_upto_pos": None, "response_msg_pos": None,
                                      "divergence_detected": False}
                     needs_inline_fallback = True

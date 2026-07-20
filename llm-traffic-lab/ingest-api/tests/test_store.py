@@ -501,3 +501,86 @@ def test_repeated_turns_do_not_grow_dedup_tables_linearly(dsn):
         assert cur.fetchone()[0] == chunk_rows_after_two_turns  # unchanged -- identical content reused
         cur.execute("select count(*) from session_tool_versions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == tool_rows_after_two_turns  # unchanged
+
+
+COUNT_TOKENS_TURN = {
+    # Real mitmproxy captures forward /v1/messages/count_tokens calls too --
+    # same session header, a messages[] history in the request body -- but
+    # the response body has no `content` at all (just a token estimate),
+    # so it is NOT a real message-producing turn (review finding C1).
+    "ts": 1782980005.0,
+    "request": {
+        "method": "POST", "host": "api.anthropic.com", "path": "/v1/messages/count_tokens",
+        "headers": {"x-claude-code-session-id": SESSION},
+        "body": {
+            "model": "claude-opus-4-8",
+            "system": [{"type": "text", "text": "instructions"}],
+            "tools": [{"name": "Bash", "description": "runs bash"}],
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+                {"role": "user", "content": "again"},
+            ],
+        },
+    },
+    "response": {
+        "status": 200,
+        "headers": {"request-id": "req_TEST_COUNT_TOKENS"},
+        "is_stream": False,
+        "body": {"input_tokens": 42},  # no "content" key -- count_tokens shape
+    },
+}
+
+
+def test_count_tokens_call_bypasses_dedup_and_does_not_phantom_append(dsn):
+    # Review finding C1: a count_tokens call (or a non-200 error/retry
+    # response) carries the session header and a messages[] history just
+    # like a real turn, but must NOT run through the dedup/append
+    # pipeline. Before the fix, `reconstruct_response` would return
+    # content=[] for it, append_response_message would insert an empty
+    # phantom assistant message at the next session_messages position,
+    # and the REAL next turn's append would then silently no-op via
+    # `on conflict (session_id, position) do nothing` -- permanently
+    # losing that turn's content and diverging every turn after it.
+    store.ingest(FIRST_TURN, dsn)
+    count_result = store.ingest(COUNT_TOKENS_TURN, dsn)
+    store.ingest(SECOND_TURN, dsn)
+
+    assert count_result["session_id"] == SESSION
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        # exactly the two real turns' messages -- no phantom entry
+        # inserted by the count_tokens call in between
+        cur.execute(
+            "select position from session_messages where session_id=%s order by position",
+            (SESSION,),
+        )
+        assert [r[0] for r in cur.fetchall()] == [0, 1, 2, 3]
+
+        # SECOND_TURN's response appended cleanly -- not falsely flagged
+        # as diverged just because a count_tokens call happened in between
+        cur.execute(
+            "select data, dedup_complete, response_msg_pos from raw_data where dedupe_key=%s",
+            ("req_TEST_SECOND",),
+        )
+        data, dedup_complete, response_msg_pos = cur.fetchone()
+        assert dedup_complete is True
+        assert response_msg_pos == 3       # clean append position, not re-routed
+        assert data is None                # clean append, NOT inline fallback
+
+        # the count_tokens call itself still produced a raw_data row via
+        # the inline-fallback path -- never-drop-a-turn still holds for it
+        cur.execute(
+            "select data, dedup_complete, response_msg_pos from raw_data where dedupe_key=%s",
+            ("req_TEST_COUNT_TOKENS",),
+        )
+        ct_data, ct_dedup_complete, ct_response_msg_pos = cur.fetchone()
+        assert ct_dedup_complete is True
+        assert ct_response_msg_pos is None  # never touched session_messages
+        assert ct_data is not None
+        assert ct_data["messages"][-1]["content"] == [{"type": "text", "text": "again"}]
+        assert ct_data["response_content"] == []  # count_tokens response has no content
+
+        # turn_count only bumps for real message-producing turns
+        cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2  # FIRST_TURN + SECOND_TURN only, not the count_tokens call
