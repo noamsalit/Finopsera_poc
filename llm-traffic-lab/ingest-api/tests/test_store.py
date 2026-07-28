@@ -816,3 +816,104 @@ def test_sub_agent_history_does_not_collide_with_main_thread(dsn):
         by_agent = dict(cur.fetchall())
     assert by_agent["agent_TEST_1"] == [0, 1]
     assert by_agent["main"] == [0, 1]
+
+
+def test_client_filled_tool_defaults_repair_instead_of_diverging(dsn):
+    """We store the assistant message from the RESPONSE stream, where the model
+    emits only the tool parameters it set. The client replays that same message
+    with omitted optional parameters filled in (e.g. replace_all: False). One
+    extra key changes the hash, so the prefix match stopped at the last stored
+    position and the turn diverged -- and because the log then stopped growing,
+    every later turn in that session diverged too. A permanent cascade from a
+    single filled-in default. The stored row is now rewritten to the client's
+    canonical form, which is what all future turns will resend."""
+    import copy
+    first = copy.deepcopy(FIRST_TURN)
+    first["response"]["body"]["content"] = [
+        {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+         "input": {"file_path": "a.py", "old_string": "x", "new_string": "y"}},
+    ]
+    store.ingest(first, dsn)
+
+    second = copy.deepcopy(SECOND_TURN)
+    second["request"]["body"]["messages"] = [
+        {"role": "user", "content": "hello"},
+        # the client's replay -- same tool call, plus the default it filled in
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+             "input": {"file_path": "a.py", "old_string": "x", "new_string": "y",
+                       "replace_all": False}}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(second, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data, response_msg_pos from raw_data where id=%s", (result["raw_id"],))
+        data, response_msg_pos = cur.fetchone()
+        assert data is None, "must append cleanly, not fall back to inline"
+        assert response_msg_pos == 3
+        # the stored message was rewritten to the client's canonical form
+        cur.execute("select content from session_messages where session_id=%s and position=1",
+                    (SESSION,))
+        stored = cur.fetchone()[0]
+        assert stored["content"][0]["input"]["replace_all"] is False
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 4      # no duplicate, no phantom row
+
+
+def test_a_genuinely_changed_tool_input_still_diverges(dsn):
+    """The repair above must not swallow real divergence: a CHANGED value is
+    not a filled-in default."""
+    import copy
+    first = copy.deepcopy(FIRST_TURN)
+    first["response"]["body"]["content"] = [
+        {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+         "input": {"file_path": "a.py", "old_string": "x"}},
+    ]
+    store.ingest(first, dsn)
+
+    second = copy.deepcopy(SECOND_TURN)
+    second["request"]["body"]["messages"] = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+             "input": {"file_path": "COMPLETELY-DIFFERENT.py", "old_string": "x"}}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(second, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is not None, "real divergence must still go inline"
+
+
+def test_parse_issues_on_non_message_traffic_are_not_errors(dsn):
+    """Claude Desktop telemetry (usage polling, event logging, plugin lists)
+    goes through the same parser as a real turn, so it reports every
+    /v1/messages field as missing -- fields it was never supposed to have.
+    At ERROR that produced 16.8k rows: ~61% of the logs table, unbounded, and
+    it buried three genuine production bugs found the same day. Expected
+    absences on non-message traffic are DEBUG; the same issue on a real turn
+    keeps its severity, because there it is a defect."""
+    telemetry = {
+        "ts": 1782980099.0,
+        "request": {"method": "POST", "host": "api.anthropic.com",
+                     "path": "/api/event_logging/v2/batch",
+                     "headers": {"x-claude-code-session-id": SESSION}, "body": {}},
+        "response": {"status": 200, "headers": {"request-id": "req_TEST_TELEMETRY"},
+                      "is_stream": False, "body": {"ok": True}},
+    }
+    store.ingest(telemetry, dsn)
+    store.ingest(FIRST_TURN, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "select count(*) from logs where session_id=%s and event='parse_issue' "
+            "and level in ('ERROR','WARNING')", (SESSION,))
+        noisy = cur.fetchone()[0]
+        cur.execute(
+            "select count(*) from logs where session_id=%s and event='parse_issue'",
+            (SESSION,))
+        total = cur.fetchone()[0]
+    assert total == 0, "telemetry parse issues must not be written at all"
+    assert noisy == 0

@@ -64,6 +64,78 @@ def upsert_tool_versions(cur, session_id: str, raw_id: int, tools: list) -> None
         )
 
 
+def _is_client_normalization_of(stored_msg, incoming_msg) -> bool:
+    """True when `incoming_msg` is the same assistant message as `stored_msg`,
+    differing only by optional tool-call parameters the client fills in with
+    their defaults when it replays history.
+
+    Why this exists: we store the assistant's message from the RESPONSE stream,
+    where the model emits only the tool parameters it actually set. The client
+    then replays that same message on the next turn with omitted optional
+    parameters filled in -- e.g. an Edit tool_use stored as
+    {file_path, old_string, new_string} comes back as
+    {file_path, old_string, new_string, replace_all: False}.
+
+    One extra key changes the hash, so the prefix match stops at the last
+    stored position and the turn is declared diverged. Worse, the log then
+    stops growing, so EVERY later turn in that session diverges too -- a
+    permanent cascade from a single filled-in default.
+
+    Only additive differences count. A changed value, a different tool, a
+    different block count or any non-tool_use change is real divergence and
+    must still be reported as such."""
+    if not isinstance(stored_msg, dict) or not isinstance(incoming_msg, dict):
+        return False
+    if stored_msg.get("role") != incoming_msg.get("role"):
+        return False
+    sb, ib = stored_msg.get("content"), incoming_msg.get("content")
+    if not isinstance(sb, list) or not isinstance(ib, list) or len(sb) != len(ib):
+        return False
+
+    saw_difference = False
+    for s, i in zip(sb, ib):
+        if s == i:
+            continue
+        if not (isinstance(s, dict) and isinstance(i, dict)):
+            return False
+        if s.get("type") != "tool_use" or i.get("type") != "tool_use":
+            return False
+        if s.get("id") != i.get("id") or s.get("name") != i.get("name"):
+            return False
+        si, ii = s.get("input"), i.get("input")
+        if not (isinstance(si, dict) and isinstance(ii, dict)):
+            return False
+        # incoming must be a strict superset with identical shared values
+        if not (set(si) <= set(ii)) or any(si[k] != ii[k] for k in si):
+            return False
+        # everything else about the block must be unchanged
+        if {k: v for k, v in s.items() if k != "input"} != {k: v for k, v in i.items() if k != "input"}:
+            return False
+        saw_difference = True
+    return saw_difference
+
+
+def _repair_normalized_tail(cur, session_id, agent_id, position, incoming_msg, incoming_hash) -> bool:
+    """Rewrite the last stored message to the client's canonical form so the
+    session stops diverging from here on. The client's version is authoritative
+    precisely because it is the one every FUTURE turn will resend -- keeping our
+    stream-derived version would make the mismatch recur forever."""
+    cur.execute(
+        "select content from session_messages "
+        "where session_id=%s and coalesce(agent_id,'')=coalesce(%s,'') and position=%s",
+        (session_id, agent_id, position),
+    )
+    row = cur.fetchone()
+    if not row or not _is_client_normalization_of(row[0], incoming_msg):
+        return False
+    cur.execute(
+        "update session_messages set content=%s, content_hash=%s "
+        "where session_id=%s and coalesce(agent_id,'')=coalesce(%s,'') and position=%s",
+        (Jsonb(incoming_msg), incoming_hash, session_id, agent_id, position),
+    )
+    return True
+
+
 def append_messages(cur, session_id: str, agent_id, raw_id: int, incoming_messages: list):
     """incoming_messages: this turn's full resent history, already
     KEEP/NICE-trimmed (see models.parse_record). Finds the longest
@@ -109,7 +181,18 @@ def append_messages(cur, session_id: str, agent_id, raw_id: int, incoming_messag
         match_len += 1
 
     if match_len < len(stored) and match_len < len(incoming_hashes):
-        return None, True
+        # Before declaring divergence, check for the one benign cause: the
+        # assistant message WE stored from the response stream, versus the
+        # client's canonical replay of that same message. See
+        # _is_client_normalization_of.
+        if (match_len == len(stored) - 1
+                and _repair_normalized_tail(cur, session_id, agent_id,
+                                            stored[match_len][0],
+                                            incoming_messages[match_len],
+                                            incoming_hashes[match_len])):
+            match_len += 1        # repaired -- the whole stored log now matches
+        else:
+            return None, True
 
     if not incoming_messages:
         return (stored[-1][0] if stored else None), False

@@ -285,7 +285,28 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
     rec = strip_nuls(rec)
     meta = record_meta(rec)
 
+    # Non-message traffic (Claude Desktop telemetry: usage polling, event
+    # logging, plugin/skill lists) is parsed by the same code path as a real
+    # turn, so it reports every /v1/messages field as "missing" -- model,
+    # input_tokens, output_tokens, cache_read, cache_creation. Those fields
+    # were never supposed to be there.
+    #
+    # Logged at the original severity this produced 20k ERROR rows: ~61% of the
+    # logs table, growing without bound, and it buried the failures that
+    # mattered -- three genuine production bugs hid in that noise.
+    #
+    # These rows are dropped rather than merely downgraded. log_event has no
+    # level filter, so a DEBUG row costs exactly as much table growth as an
+    # ERROR one; downgrading would fix how it reads while leaving the volume
+    # problem untouched. Their information content is zero: telemetry having no
+    # `model`/`usage` is true by construction, every time, for every such
+    # record. The same issue on a real turn keeps its original severity,
+    # because there it IS a defect.
+    _is_real_turn = is_message_call(meta["path"], meta["status"])
+
     def _log(severity: str, message: str) -> None:
+        if not _is_real_turn:
+            return
         log_event(severity, "ingest_api", "parse_issue", message,
                   session_id=meta["session_id"], dsn=dsn)
 
