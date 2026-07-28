@@ -917,3 +917,97 @@ def test_parse_issues_on_non_message_traffic_are_not_errors(dsn):
         total = cur.fetchone()[0]
     assert total == 0, "telemetry parse issues must not be written at all"
     assert noisy == 0
+
+
+SIDE_CHANNEL_INSTR = ("Describe your most recent action in 3-5 words using present "
+                       "tense (-ing). Name the file or function, not the tool.")
+
+
+def test_side_channel_polluted_history_is_repaired_not_diverged(dsn):
+    """Claude Code makes side-channel calls (e.g. the status-line summary) that
+    resend the SAME conversation with an instruction glued onto the last user
+    message. That polluted copy lands in the append-only log first; every later
+    real turn sends the clean version, mismatches mid-history, and diverges.
+    173 of 200 sampled unrecoverable turns had exactly this shape."""
+    import copy
+    side = copy.deepcopy(FIRST_TURN)
+    side["response"]["headers"]["request-id"] = "req_TEST_SIDECHANNEL"
+    side["request"]["body"]["messages"] = [
+        {"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "text", "text": SIDE_CHANNEL_INSTR}]},
+    ]
+    store.ingest(side, dsn)
+
+    real = copy.deepcopy(SECOND_TURN)
+    real["request"]["body"]["messages"] = [
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},   # clean
+        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(real, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is None, "must append cleanly, not fall back to inline"
+        cur.execute("select content from session_messages where session_id=%s and position=0",
+                    (SESSION,))
+        stored = cur.fetchone()[0]
+    texts = [b.get("text") for b in stored["content"]]
+    assert texts == ["hello"], f"injected instruction should be gone, got {texts}"
+
+
+def test_a_real_extra_user_message_block_still_diverges(dsn):
+    """The repair must not swallow a genuine difference: extra text that is NOT
+    a known side-channel instruction is real divergence."""
+    import copy
+    first = copy.deepcopy(FIRST_TURN)
+    first["request"]["body"]["messages"] = [
+        {"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "text", "text": "and something the user really typed"}]},
+    ]
+    store.ingest(first, dsn)
+
+    second = copy.deepcopy(SECOND_TURN)
+    second["request"]["body"]["messages"] = [
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(second, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is not None, "real divergence must still go inline"
+
+
+def test_side_channel_call_never_enters_the_log(dsn):
+    """The durable fix: a side-channel call is kept out of session_messages
+    entirely, like a count_tokens call. Repairing after the fact only fixed the
+    request half -- its 3-5 word summary RESPONSE still occupied the position
+    the real assistant message belongs at, which kept the session diverged."""
+    import copy
+    store.ingest(FIRST_TURN, dsn)
+
+    side = copy.deepcopy(SECOND_TURN)
+    side["response"]["headers"]["request-id"] = "req_TEST_SC_EXCLUDED"
+    side["request"]["body"]["messages"] = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+        {"role": "user", "content": [{"type": "text", "text": SIDE_CHANNEL_INSTR}]},
+    ]
+    side["response"]["body"]["content"] = [{"type": "text", "text": "Editing analysis.py"}]
+    result = store.ingest(side, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data, response_msg_pos from raw_data where id=%s", (result["raw_id"],))
+        data, pos = cur.fetchone()
+        assert data is not None, "side-channel call must be stored inline"
+        assert pos is None, "it must not claim a session_messages position"
+        # the log still holds only the real turn's two messages
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2
+        # ...but it is still counted for tokens
+        cur.execute("select count(*) from token_counters where raw_id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] == 1, "a side-channel call still consumes tokens"

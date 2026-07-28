@@ -115,18 +115,101 @@ def _is_client_normalization_of(stored_msg, incoming_msg) -> bool:
     return saw_difference
 
 
-def _repair_normalized_tail(cur, session_id, agent_id, position, incoming_msg, incoming_hash) -> bool:
-    """Rewrite the last stored message to the client's canonical form so the
-    session stops diverging from here on. The client's version is authoritative
-    precisely because it is the one every FUTURE turn will resend -- keeping our
-    stream-derived version would make the mismatch recur forever."""
+# Instructions Claude Code appends to a copy of the conversation when it makes
+# a side-channel call (e.g. the status line's "what is it doing right now"
+# summary). Such a call carries the same session and agent headers and the same
+# history, but with an extra instruction block glued onto the last user
+# message. If that polluted copy lands in the append-only log first, every
+# subsequent REAL turn sends the clean version, mismatches, and diverges --
+# 173 of 200 sampled unrecoverable turns had exactly this shape.
+#
+# Matching on the prose is not elegant, but it is the only signal present:
+# these requests are otherwise indistinguishable from real turns (same path,
+# same headers, and on historical records request_meta is empty). If Anthropic
+# reword it, this degrades to today's behaviour -- divergence -- rather than
+# to anything worse. Add new markers here as they are observed.
+SIDE_CHANNEL_MARKERS = (
+    "Describe your most recent action in 3-5 words",
+)
+
+
+def is_side_channel_call(messages: list) -> bool:
+    """True when this request is one of Claude Code's side-channel calls --
+    it resends the real conversation with an instruction appended to the last
+    user message, to get something like the status line's activity summary.
+
+    Such a call must NOT enter the append-only log at all: both halves of it
+    are wrong for the log. Its REQUEST carries an extra instruction block, and
+    its RESPONSE is a 3-5 word summary that would occupy the position where the
+    turn's real assistant message belongs. Repairing after the fact only ever
+    fixed the request half -- the summary response stayed and kept the session
+    diverged (91 of 200 sampled turns had a stored 1-block summary where the
+    real turn has thinking + tool_use + text).
+
+    Same treatment as a count_tokens call (review finding C1): it carries the
+    session and agent headers and a messages[] body, but is not a real
+    conversation turn, so it is stored inline and skipped by the dedup
+    pipeline."""
+    if not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return False
+    blocks = last.get("content")
+    if not isinstance(blocks, list) or not blocks:
+        return False
+    tail = blocks[-1]
+    if not isinstance(tail, dict) or tail.get("type") != "text":
+        return False
+    text = tail.get("text") or ""
+    return any(m in text for m in SIDE_CHANNEL_MARKERS)
+
+
+def _is_side_channel_pollution_of(stored_msg, incoming_msg) -> bool:
+    """True when `stored_msg` is `incoming_msg` plus trailing side-channel
+    instruction text blocks -- i.e. what we stored is a polluted copy and the
+    incoming clean version is the canonical one."""
+    if not isinstance(stored_msg, dict) or not isinstance(incoming_msg, dict):
+        return False
+    if stored_msg.get("role") != incoming_msg.get("role"):
+        return False
+    sb, ib = stored_msg.get("content"), incoming_msg.get("content")
+    if not isinstance(sb, list) or not isinstance(ib, list) or len(sb) <= len(ib):
+        return False
+    if any(sb[k] != ib[k] for k in range(len(ib))):
+        return False          # the shared prefix must be identical
+    extra = sb[len(ib):]
+    return all(
+        isinstance(b, dict) and b.get("type") == "text"
+        and any(m in (b.get("text") or "") for m in SIDE_CHANNEL_MARKERS)
+        for b in extra
+    )
+
+
+def _try_repair_position(cur, session_id, agent_id, position, incoming_msg, incoming_hash) -> bool:
+    """Rewrite one stored message to the client's canonical form so the session
+    stops diverging from here on.
+
+    Two benign causes are repaired, and only these two:
+      * the client filled in optional tool parameters it had omitted (additive)
+      * we stored a side-channel copy carrying an injected instruction
+        (subtractive)
+
+    In both cases the incoming version is authoritative precisely because it is
+    the one every FUTURE turn resends -- keeping ours would make the mismatch
+    recur forever. Anything else is real divergence and must not be repaired
+    away."""
     cur.execute(
         "select content from session_messages "
         "where session_id=%s and coalesce(agent_id,'')=coalesce(%s,'') and position=%s",
         (session_id, agent_id, position),
     )
     row = cur.fetchone()
-    if not row or not _is_client_normalization_of(row[0], incoming_msg):
+    if not row:
+        return False
+    stored_msg = row[0]
+    if not (_is_client_normalization_of(stored_msg, incoming_msg)
+            or _is_side_channel_pollution_of(stored_msg, incoming_msg)):
         return False
     cur.execute(
         "update session_messages set content=%s, content_hash=%s "
@@ -176,23 +259,25 @@ def append_messages(cur, session_id: str, agent_id, raw_id: int, incoming_messag
 
     match_len = 0
     for i in range(min(len(stored), len(incoming_hashes))):
-        if stored[i][1] != incoming_hashes[i]:
-            break
-        match_len += 1
+        if stored[i][1] == incoming_hashes[i]:
+            match_len += 1
+            continue
+        # A mismatch is not necessarily divergence. Two benign causes are
+        # repairable in place (see _try_repair_position); anything else really
+        # is a rewritten history and must stop the match here.
+        #
+        # Repair is attempted at ANY position, not just the last stored one.
+        # Side-channel pollution lands mid-history -- in the sampled data the
+        # break was typically several messages back, not at the tail -- so a
+        # tail-only repair would leave exactly the case this exists to fix.
+        if _try_repair_position(cur, session_id, agent_id, stored[i][0],
+                                incoming_messages[i], incoming_hashes[i]):
+            match_len += 1
+            continue
+        break
 
     if match_len < len(stored) and match_len < len(incoming_hashes):
-        # Before declaring divergence, check for the one benign cause: the
-        # assistant message WE stored from the response stream, versus the
-        # client's canonical replay of that same message. See
-        # _is_client_normalization_of.
-        if (match_len == len(stored) - 1
-                and _repair_normalized_tail(cur, session_id, agent_id,
-                                            stored[match_len][0],
-                                            incoming_messages[match_len],
-                                            incoming_hashes[match_len])):
-            match_len += 1        # repaired -- the whole stored log now matches
-        else:
-            return None, True
+        return None, True
 
     if not incoming_messages:
         return (stored[-1][0] if stored else None), False

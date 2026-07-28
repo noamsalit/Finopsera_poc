@@ -84,6 +84,15 @@ def run(dsn, limit=None, dry_run=False):
                 counts["unparseable"] += 1
                 continue
             system_chunks, tools, messages, response_content = parts
+            # Mirror store.ingest()'s exclusion. This script calls
+            # run_dedup_for_turn directly, so without this it re-pollutes the
+            # log with the very side-channel calls the ingest path now keeps
+            # out -- which is exactly what happened: deleting the polluted rows
+            # and re-running reproduced byte-identical counts, because the
+            # rerun put them straight back.
+            if dedup.is_side_channel_call(messages):
+                counts["side_channel_skipped"] = counts.get("side_channel_skipped", 0) + 1
+                continue
             if dry_run:
                 continue
             try:

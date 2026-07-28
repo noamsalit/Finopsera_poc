@@ -345,7 +345,17 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     log_event(severity, "ingest_api", "dedup_issue", message,
                               session_id=meta["session_id"], raw_id=raw_id, dsn=dsn)
 
-                if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
+                # A side-channel call is excluded here for the same reason a
+                # count_tokens call is (review finding C1): it carries the
+                # session/agent headers and a full messages[] history, but is
+                # not a real conversation turn. Letting it through corrupts the
+                # log from both ends -- an extra instruction block on the
+                # request, and a 3-5 word summary response occupying the
+                # position the real assistant message belongs at. It still gets
+                # a raw_data row and token counters; it just does not define
+                # the conversation.
+                if (meta["session_id"] and is_message_call(meta["path"], meta["status"])
+                        and not dedup.is_side_channel_call(parsed["messages"])):
                     dedup_result = dedup.run_dedup_for_turn(
                         conn, meta["session_id"], meta["agent_id"], raw_id,
                         parsed["system_chunks"], parsed["tools"], parsed["messages"],
