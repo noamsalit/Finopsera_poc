@@ -112,21 +112,43 @@
 </div>
 
 <div class="card">
-  <h2>Activity breakdown
-    <span class="badge">{{ activity.classified }} of {{ activity.total }} turns classified ({{ activity.pct }}%)</span>
-  </h2>
-  <div class="sub">Only classified turns appear below. This is a small sample of
-    all traffic — read it as indicative, not representative.</div>
-  {% set mx = activity.buckets|map(attribute='count')|max %}
-  {% for b in activity.buckets %}
-  <div style="display:flex;align-items:center;gap:.8rem;margin-bottom:.35rem">
+  <h2>Activity breakdown</h2>
+  <div class="sub">Two independent signals, each with its own coverage. The
+    tool-use fingerprint is free and runs on every turn that has tool calls;
+    the LLM classifier costs a CLI call per turn, so it is only sampled.
+    Comparing them is the point — the LLM has to beat the free baseline to
+    earn its cost.</div>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--series-1)"></i>tool-use fingerprint —
+      {{ activity.fp.classified }} turns ({{ activity.fp.pct }}%)</span>
+    <span><i class="dot" style="background:var(--series-2)"></i>LLM classifier —
+      {{ activity.llm.classified }} turns ({{ activity.llm.pct }}%)</span>
+  </div>
+  {% set mxf = activity.rows|map(attribute='fp')|max %}
+  {% set mxl = activity.rows|map(attribute='llm')|max %}
+  {% for b in activity.rows %}
+  <div style="display:flex;align-items:center;gap:.8rem;margin-bottom:.5rem">
     <div style="width:130px;color:var(--text-secondary);font-size:13px">{{ b.name.replace('_',' ') }}</div>
-    <div style="flex:1;background:var(--surface-0);border-radius:4px;height:16px">
-      <div style="width:{{ (100*b.count/mx) if mx else 0 }}%;height:100%;background:var(--series-1);border-radius:4px"></div>
+    <div style="flex:1">
+      <div style="display:flex;align-items:center;gap:.5rem;margin-bottom:2px">
+        <div style="flex:1;background:var(--surface-0);border-radius:4px;height:13px">
+          <div style="width:{{ (100*b.fp/mxf) if mxf else 0 }}%;height:100%;background:var(--series-1);border-radius:4px"></div>
+        </div>
+        <span class="num muted" style="width:48px;font-size:12px">{{ b.fp }}</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:.5rem">
+        <div style="flex:1;background:var(--surface-0);border-radius:4px;height:13px">
+          <div style="width:{{ (100*b.llm/mxl) if mxl else 0 }}%;height:100%;background:var(--series-2);border-radius:4px"></div>
+        </div>
+        <span class="num muted" style="width:48px;font-size:12px">{{ b.llm }}</span>
+      </div>
     </div>
-    <div class="num" style="width:44px;font-variant-numeric:tabular-nums">{{ b.count }}</div>
   </div>
   {% endfor %}
+  <div class="muted" style="font-size:12px;margin-top:.6rem">
+    Bars are scaled per signal, not shared — the two cover very different
+    numbers of turns, so absolute heights are not comparable. Compare shapes.
+  </div>
 </div>
 
 <div class="card">

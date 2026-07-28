@@ -111,29 +111,45 @@ def sessions_list(cur, user=None, limit=200):
                       "cache_read", "tagged"], r)) for r in cur.fetchall()]
 
 
-def activity_breakdown(cur, user=None):
-    """Returns counts AND the honest coverage denominator. The badge is part of
-    the data, not an optional annotation -- a 1% sample must never render as if
-    it were the population."""
-    cur.execute(f"""
+def _one_worker_breakdown(cur, worker_name, total):
+    cur.execute("""
         select wf.result->0->>'bucket' as bucket, count(distinct wf.raw_id)
-        from worker_findings wf
-        where wf.worker_name = 'activity_classifier_llm'
-        group by 1
-    """)
+        from worker_findings wf where wf.worker_name = %s group by 1
+    """, (worker_name,))
     counts = {b: 0 for b in BUCKETS}
     classified = 0
     for bucket, n in cur.fetchall():
         if bucket in counts:
             counts[bucket] = n
         classified += n
+    return {
+        "worker": worker_name,
+        "counts": counts,
+        "classified": classified,
+        "pct": round(100.0 * classified / total, 1) if total else 0,
+    }
+
+
+def activity_breakdown(cur, user=None):
+    """Both classifiers side by side, each with its OWN coverage figure.
+
+    They differ enormously: tool_use_fingerprint is free and backfilled over
+    every turn that has tool calls (~54%), while activity_classifier_llm costs
+    a CLI call per turn and is only sampled (~1%). Showing one merged number
+    would hide that. Comparing the two is also the actual point of having both
+    -- plan.md item #6 exists to give the LLM a free baseline to beat.
+    """
     cur.execute(f"select count(*) {REAL_TURNS}")
     total = cur.fetchone()[0]
+    fp = _one_worker_breakdown(cur, "tool_use_fingerprint", total)
+    llm = _one_worker_breakdown(cur, "activity_classifier_llm", total)
+    order = sorted(BUCKETS, key=lambda b: -(fp["counts"][b] + llm["counts"][b]))
     return {
-        "buckets": [{"name": b, "count": counts[b]} for b in
-                    sorted(BUCKETS, key=lambda x: -counts[x])],
-        "classified": classified, "total": total,
-        "pct": round(100.0 * classified / total, 1) if total else 0,
+        "total": total,
+        "rows": [{"name": b, "fp": fp["counts"][b], "llm": llm["counts"][b]} for b in order],
+        "fp": fp, "llm": llm,
+        # kept for the badge/back-compat
+        "classified": fp["classified"], "pct": fp["pct"],
     }
 
 
