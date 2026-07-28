@@ -15,3 +15,7 @@ ingest-api/claude-cli-credentials/
 ingest-api-remote/certs/
 .hetzner-lab/
 .superpowers/
+
+# Tagger guide -- carries the VM IP and SSH username. Shared with partners
+# directly, not through the repo.
+docs/TAGGER-GUIDE.md
