@@ -268,7 +268,7 @@ def test_redelivery_after_partial_completion_repairs_rather_than_diverges(dsn):
     import dedup as dedup_module
     with psycopg.connect(dsn) as conn:
         dedup_result = dedup_module.run_dedup_for_turn(
-            conn, SESSION, raw_id,
+            conn, SESSION, None, raw_id,   # None agent_id = main thread
             system_chunks=[{"type": "text", "text": "instructions"}],
             tools=[{"name": "Bash", "description": "runs bash"}],
             messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
@@ -775,3 +775,44 @@ def test_nul_bytes_in_captured_content_do_not_lose_the_turn(dsn):
         stored = " ".join(r[0] for r in cur.fetchall())
     assert "beforeafter" in stored   # NUL stripped, surrounding text kept
     assert "\\u0000" not in stored
+
+
+def test_sub_agent_history_does_not_collide_with_main_thread(dsn):
+    """One x-claude-code-session-id covers MANY independent conversations:
+    sub-agents run in the same CLI process and inherit the session header
+    (one real session had 54 distinct agents). Before agent_id scoping,
+    session_messages was keyed on (session_id, position) alone, so the main
+    thread claimed the positions and every sub-agent turn mismatched at
+    position 0 -- misread as "history divergence" and dumped to the inline
+    fallback, where the orchestrator never looks. That was the bulk of the
+    ~75% analysis gap."""
+    import copy
+    store.ingest(FIRST_TURN, dsn)   # main thread, no agent header
+
+    sub = copy.deepcopy(FIRST_TURN)
+    sub["request"]["headers"]["x-claude-code-agent-id"] = "agent_TEST_1"
+    sub["response"]["headers"]["request-id"] = "req_TEST_SUBAGENT"
+    # A genuinely different conversation -- shares nothing with the main thread.
+    sub["request"]["body"]["messages"] = [
+        {"role": "user", "content": "Perform a web search for the query: X"}]
+    sub["response"]["body"]["content"] = [{"type": "text", "text": "search done"}]
+
+    result = store.ingest(sub, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        # The sub-agent turn must be dedup'd normally, NOT dumped inline.
+        cur.execute("select data, dedup_complete, agent_id from raw_data where id=%s",
+                    (result["raw_id"],))
+        data, complete, agent_id = cur.fetchone()
+        assert agent_id == "agent_TEST_1"
+        assert complete is True
+        assert data is None, "sub-agent turn must not fall back to inline storage"
+
+        # Each conversation keeps its own position sequence from 0.
+        cur.execute(
+            "select coalesce(agent_id,'main'), array_agg(position order by position) "
+            "from session_messages where session_id=%s group by 1 order by 1",
+            (SESSION,))
+        by_agent = dict(cur.fetchall())
+    assert by_agent["agent_TEST_1"] == [0, 1]
+    assert by_agent["main"] == [0, 1]

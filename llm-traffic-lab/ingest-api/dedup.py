@@ -64,7 +64,7 @@ def upsert_tool_versions(cur, session_id: str, raw_id: int, tools: list) -> None
         )
 
 
-def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
+def append_messages(cur, session_id: str, agent_id, raw_id: int, incoming_messages: list):
     """incoming_messages: this turn's full resent history, already
     KEEP/NICE-trimmed (see models.parse_record). Finds the longest
     prefix of `incoming_messages` that matches what's already stored
@@ -88,8 +88,15 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
     stored degraded/inline instead (see store.py) rather than
     corrupting this append-only log."""
     cur.execute(
-        "select position, content_hash from session_messages where session_id=%s order by position",
-        (session_id,),
+        # Scoped by agent, not just session. One session_id covers many
+        # independent conversations (sub-agents inherit the session header),
+        # so an unscoped read compares this agent's history against a
+        # DIFFERENT conversation's -- guaranteeing a position-0 mismatch that
+        # gets misread as "history divergence". coalesce() because NULL means
+        # main thread, and NULL = NULL is never true in SQL.
+        "select position, content_hash from session_messages "
+        "where session_id=%s and coalesce(agent_id,'') = coalesce(%s,'') order by position",
+        (session_id, agent_id),
     )
     stored = cur.fetchall()
 
@@ -121,11 +128,11 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
         # Do not weaken/remove the lock without revisiting this.
         cur.execute(
             """
-            insert into session_messages (session_id, position, role, content, content_hash, first_seen_raw_id)
-            values (%s, %s, %s, %s, %s, %s)
-            on conflict (session_id, position) do nothing
+            insert into session_messages (session_id, agent_id, position, role, content, content_hash, first_seen_raw_id)
+            values (%s, %s, %s, %s, %s, %s, %s)
+            on conflict (session_id, coalesce(agent_id,''), position) do nothing
             """,
-            (session_id, next_position, msg.get("role"), Jsonb(msg), incoming_hashes[i], raw_id),
+            (session_id, agent_id, next_position, msg.get("role"), Jsonb(msg), incoming_hashes[i], raw_id),
         )
         last_position = next_position
         next_position += 1
@@ -133,7 +140,7 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
     return last_position, False
 
 
-def append_response_message(cur, session_id: str, raw_id: int, history_upto_pos, response_content: list) -> int:
+def append_response_message(cur, session_id: str, agent_id, raw_id: int, history_upto_pos, response_content: list) -> int:
     """Appends the turn's own response as the next message
     (role=assistant), using the response itself as the source of truth
     rather than waiting for a hypothetical next turn to resend it."""
@@ -142,16 +149,16 @@ def append_response_message(cur, session_id: str, raw_id: int, history_upto_pos,
     h = hashing.content_hash(msg)
     cur.execute(
         """
-        insert into session_messages (session_id, position, role, content, content_hash, first_seen_raw_id)
-        values (%s, %s, %s, %s, %s, %s)
-        on conflict (session_id, position) do nothing
+        insert into session_messages (session_id, agent_id, position, role, content, content_hash, first_seen_raw_id)
+        values (%s, %s, %s, %s, %s, %s, %s)
+        on conflict (session_id, coalesce(agent_id,''), position) do nothing
         """,
-        (session_id, position, "assistant", Jsonb(msg), h, raw_id),
+        (session_id, agent_id, position, "assistant", Jsonb(msg), h, raw_id),
     )
     return position
 
 
-def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
+def run_dedup_for_turn(conn, session_id: str, agent_id, raw_id: int, system_chunks: list,
                         tools: list, messages: list, response_content: list, log_fn) -> dict:
     """Runs the system-chunk/tool/message dedup steps for one turn.
 
@@ -196,7 +203,7 @@ def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
                 message_step_succeeded = False
                 try:
                     with conn.transaction():
-                        history_upto_pos, divergence = append_messages(cur, session_id, raw_id, messages)
+                        history_upto_pos, divergence = append_messages(cur, session_id, agent_id, raw_id, messages)
                         result["history_upto_pos"] = history_upto_pos
                         result["divergence_detected"] = divergence
                         message_step_succeeded = True
@@ -207,7 +214,8 @@ def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
                     try:
                         with conn.transaction():
                             result["response_msg_pos"] = append_response_message(
-                                cur, session_id, raw_id, result["history_upto_pos"], response_content)
+                                cur, session_id, agent_id, raw_id,
+                                result["history_upto_pos"], response_content)
                     except Exception as exc:
                         log_fn("ERROR", f"response append failed for raw_id={raw_id}: {exc}")
     except Exception as exc:

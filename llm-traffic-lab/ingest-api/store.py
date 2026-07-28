@@ -92,6 +92,15 @@ def record_meta(rec: dict) -> dict:
     )
     return {
         "session_id": header_get(req_headers, "x-claude-code-session-id"),
+        # One session_id covers MANY independent conversations: Claude Code's
+        # sub-agents run in the same CLI process and inherit the session
+        # header (one real session had 54 distinct agents). NULL here means
+        # the main thread -- a real value, not a missing one; main-thread
+        # turns are 57% of billable spend. Without this, every sub-agent's
+        # history mismatches the main thread's at position 0, gets read as
+        # "history divergence", and is dumped inline where the orchestrator
+        # never looks.
+        "agent_id": header_get(req_headers, "x-claude-code-agent-id"),
         "request_id": request_id,
         "account_user": header_get(resp_headers, "anthropic-organization-id"),
         "path": req.get("path"),
@@ -129,13 +138,13 @@ def insert_raw_shell(cur, meta: dict, request_meta: dict, response_meta: dict) -
     cur.execute(
         """
         insert into raw_data
-          (dedupe_key, account_user, session_id, captured_at, request_id, path,
+          (dedupe_key, account_user, session_id, agent_id, captured_at, request_id, path,
            request_meta, response_meta)
-        values (%s, %s, %s, %s, %s, %s, %s, %s)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (dedupe_key) do update set ingested_at = raw_data.ingested_at
         returning id, (xmax = 0) as inserted
         """,
-        (meta["dedupe_key"], meta["account_user"], meta["session_id"],
+        (meta["dedupe_key"], meta["account_user"], meta["session_id"], meta["agent_id"],
          meta["captured_at"], meta["request_id"], meta["path"],
          Jsonb(request_meta), Jsonb(response_meta)),
     )
@@ -159,7 +168,8 @@ def finalize_dedup(cur, raw_id: int, history_upto_pos, response_msg_pos) -> None
     )
 
 
-def insert_token_counters(cur, raw_id: int, session_id: Optional[str], ts,
+def insert_token_counters(cur, raw_id: int, session_id: Optional[str],
+                           agent_id: Optional[str], ts,
                            model: Optional[str], stop_reason: Optional[str],
                            message_id: Optional[str], usage: dict) -> None:
     """One row per real conversation turn. Caller MUST gate this on
@@ -172,12 +182,12 @@ def insert_token_counters(cur, raw_id: int, session_id: Optional[str], ts,
     cur.execute(
         """
         insert into token_counters
-          (raw_id, session_id, turn_index, ts, model, stop_reason, message_id,
+          (raw_id, session_id, agent_id, turn_index, ts, model, stop_reason, message_id,
            input_tokens, output_tokens, thinking_tokens, cache_read_tokens, cache_creation_tokens)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (raw_id) do nothing
         """,
-        (raw_id, session_id, turn_index, ts, model, stop_reason, message_id,
+        (raw_id, session_id, agent_id, turn_index, ts, model, stop_reason, message_id,
          usage.get("input_tokens", 0), usage.get("output_tokens", 0),
          usage.get("thinking_tokens", 0), usage.get("cache_read_input_tokens", 0),
          usage.get("cache_creation_input_tokens", 0)),
@@ -316,7 +326,7 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
 
                 if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
                     dedup_result = dedup.run_dedup_for_turn(
-                        conn, meta["session_id"], raw_id,
+                        conn, meta["session_id"], meta["agent_id"], raw_id,
                         parsed["system_chunks"], parsed["tools"], parsed["messages"],
                         trimmed_response_content,
                         log_fn=_dedup_log,
@@ -412,7 +422,8 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                         # any per-turn aggregate that didn't know to filter
                         # `model is not null`.
                         insert_token_counters(
-                            cur, raw_id, meta["session_id"], meta["captured_at"],
+                            cur, raw_id, meta["session_id"], meta["agent_id"],
+                            meta["captured_at"],
                             parsed["request_meta"].get("model"),
                             reconstructed.get("stop_reason"), reconstructed.get("id"),
                             usage,
