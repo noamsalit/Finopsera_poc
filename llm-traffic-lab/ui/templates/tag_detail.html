@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% set active = 'tag' %}
+{% block title %}Tag {{ d.session_id[:8] }} · Finops{% endblock %}
+{% block body %}
+<div class="tiles">
+  <div class="tile"><div class="v">{{ d.turns }}</div><div class="l">Turns</div></div>
+  <div class="tile"><div class="v">{{ d.billable|n }}</div><div class="l">Billable</div></div>
+  <div class="tile"><div class="v">{{ d.cache_read|n }}</div><div class="l">Cache read</div></div>
+  <div class="tile"><div class="v" style="font-size:15px">{{ d.started.strftime('%Y-%m-%d %H:%M') if d.started else '—' }}</div><div class="l">Started</div></div>
+</div>
+
+<div class="card">
+  <h2>Tag this session</h2>
+  <div class="sub">Saved against your name ({{ session.get('tagger','anon') }}). Re-saving updates your own tag.</div>
+  <form method="post">
+    <label class="muted" style="display:block;margin-bottom:.3rem">Activity bucket</label>
+    <div style="display:flex;flex-wrap:wrap;gap:.9rem;margin-bottom:1rem">
+      {% for b in buckets %}
+      <label style="display:inline-flex;align-items:center;gap:.35rem">
+        <input type="radio" name="bucket" value="{{ b }}"> {{ b.replace('_',' ') }}
+      </label>
+      {% endfor %}
+    </div>
+    <label class="muted" style="display:block;margin-bottom:.3rem">Task / ticket ID</label>
+    <input name="task_id" placeholder="e.g. PROJ-482 (free text for now)" style="width:280px">
+    <label class="muted" style="display:block;margin:.8rem 0 .3rem">Notes</label>
+    <textarea name="notes" rows="2" style="width:100%"></textarea>
+    <div style="margin-top:.9rem"><button class="primary" type="submit">Save tag</button></div>
+  </form>
+  {% if d.tags %}
+  <div style="margin-top:1.2rem">
+    <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.4rem">Existing tags</div>
+    <table><thead><tr><th>Tagger</th><th>Bucket</th><th>Task</th><th>Notes</th></tr></thead><tbody>
+      {% for t in d.tags %}<tr><td>{{ t.tagged_by }}</td><td>{{ t.bucket or '—' }}</td>
+      <td>{{ t.task_id or '—' }}</td><td class="muted">{{ t.notes or '—' }}</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Conversation <span class="badge">first {{ d.messages|length }} messages</span></h2>
+  <div class="sub">Turn-level tagging is not built yet — the per-turn control below is a placeholder.</div>
+  {% if not d.messages %}
+    <p class="muted">No stored messages for this session. It predates the dedup cutover
+      (2026-07-20) or hit the inline-fallback path, so its content lives in <code>raw_data</code> only.</p>
+  {% endif %}
+  {% for m in d.messages %}
+  <div style="border-top:1px solid var(--border);padding:.7rem 0">
+    <div style="display:flex;align-items:center;gap:.6rem;margin-bottom:.3rem">
+      <span class="badge">{{ m.role }}</span>
+      <span class="muted" style="font-size:12px">#{{ m.position }}</span>
+      <button disabled title="Turn-level tagging not built yet" style="margin-left:auto;opacity:.45;cursor:not-allowed">tag turn</button>
+    </div>
+    <div style="white-space:pre-wrap;font-size:13px;color:var(--text-secondary);max-height:200px;overflow:auto">{{ m.text or '(no text blocks)' }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}

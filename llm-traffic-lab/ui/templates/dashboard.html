@@ -1,0 +1,158 @@
+{% extends "base.html" %}
+{% set active = 'dash' %}
+{% block title %}Dashboard · Finops{% endblock %}
+{% block body %}
+
+<form class="filters" method="get">
+  <label class="muted" for="user">User</label>
+  <select name="user" id="user" onchange="this.form.submit()">
+    <option value="">All users ({{ users|length }})</option>
+    {% for u in users %}
+    <option value="{{ u.id }}" {{ 'selected' if u.id == selected_user }}>
+      {{ u.id[:8] }}… — {{ u.sessions }} sessions, {{ u.billable|n }} billable
+    </option>
+    {% endfor %}
+  </select>
+  {% if selected_user %}<a href="{{ url_for('dashboard') }}">clear</a>{% endif %}
+</form>
+
+<div class="tiles">
+  <div class="tile"><div class="v">{{ totals.total|n }}</div><div class="l">Total tokens</div></div>
+  <div class="tile"><div class="v">{{ totals.billable|n }}</div><div class="l">Billable</div></div>
+  <div class="tile"><div class="v">{{ totals.turns|n }}</div><div class="l">Turns</div></div>
+  <div class="tile"><div class="v">{{ totals.sessions }}</div><div class="l">Sessions</div></div>
+  <div class="tile"><div class="v">{{ top_model.replace('claude-','') }}</div><div class="l">Top model</div></div>
+</div>
+
+<div class="card">
+  <h2>Cache efficiency</h2>
+  <div class="sub">Cache reads vs billable tokens (input + output).</div>
+  <div style="display:flex;align-items:baseline;gap:1rem;flex-wrap:wrap">
+    <div style="font-size:38px;font-weight:680;letter-spacing:-.03em">{{ totals.cache_ratio }}:1</div>
+    <div class="muted">{{ totals.cache_read|n }} cached vs {{ totals.billable|n }} billable
+      — cache is {{ totals.cache_pct }}% of all tokens</div>
+  </div>
+  <!-- Single ratio -> meter, not a pie. -->
+  <div style="margin-top:.8rem;height:10px;background:var(--surface-0);border-radius:999px;overflow:hidden;display:flex;gap:2px">
+    <div style="width:{{ totals.cache_pct }}%;background:var(--series-1)"></div>
+    <div style="flex:1;background:var(--series-2)"></div>
+  </div>
+  <div class="legend" style="margin-top:.5rem">
+    <span><i class="dot" style="background:var(--series-1)"></i>cache read</span>
+    <span><i class="dot" style="background:var(--series-2)"></i>billable</span>
+  </div>
+</div>
+
+<div class="card">
+  <h2>Billable tokens over time</h2>
+  <div class="sub">Input + output per day, by model. Cache reads are excluded —
+    they are ~{{ totals.cache_ratio }}x larger and would flatten every line into the axis.</div>
+  {% if timeseries.days %}
+  <div class="legend" id="legend"></div>
+  <div class="scroll"><svg id="chart" width="1100" height="260" role="img"
+       aria-label="Billable tokens per day by model"></svg></div>
+  <div id="tip" style="position:fixed;display:none;pointer-events:none;background:var(--surface-1);
+       border:1px solid var(--border);border-radius:8px;padding:.5rem .7rem;font-size:12.5px;
+       box-shadow:0 4px 14px rgba(0,0,0,.18);z-index:10"></div>
+  <script id="ts" type="application/json">{{ timeseries|tojson }}</script>
+  <script>
+  (function(){
+    const D = JSON.parse(document.getElementById('ts').textContent);
+    const svg = document.getElementById('chart'), tip = document.getElementById('tip');
+    const W=1100,H=260,P={t:14,r:16,b:26,l:58};
+    const iw=W-P.l-P.r, ih=H-P.t-P.b;
+    const max = Math.max(1, ...D.series.flatMap(s=>s.data));
+    const x = i => P.l + (D.days.length<2 ? iw/2 : i*iw/(D.days.length-1));
+    const y = v => P.t + ih - (v/max)*ih;
+    const col = i => getComputedStyle(document.documentElement).getPropertyValue('--series-'+(i+1)).trim();
+    const ns='http://www.w3.org/2000/svg';
+    const el=(n,a)=>{const e=document.createElementNS(ns,n);for(const k in a)e.setAttribute(k,a[k]);return e;};
+    // recessive grid + axis labels
+    for(let g=0; g<=4; g++){
+      const v=max*g/4, yy=y(v);
+      svg.appendChild(el('line',{x1:P.l,x2:W-P.r,y1:yy,y2:yy,stroke:'var(--border)','stroke-width':1}));
+      const t=el('text',{x:P.l-8,y:yy+4,'text-anchor':'end',fill:'var(--text-muted)','font-size':11});
+      t.textContent = v>=1e6?(v/1e6).toFixed(1)+'M':v>=1e3?(v/1e3).toFixed(0)+'k':Math.round(v);
+      svg.appendChild(t);
+    }
+    D.days.forEach((d,i)=>{ if(i%Math.ceil(D.days.length/8)===0){
+      const t=el('text',{x:x(i),y:H-8,'text-anchor':'middle',fill:'var(--text-muted)','font-size':11});
+      t.textContent=d.slice(5); svg.appendChild(t); }});
+    // 2px lines, >=8px markers
+    D.series.forEach((s,si)=>{
+      const c=col(si);
+      svg.appendChild(el('path',{d:s.data.map((v,i)=>(i?'L':'M')+x(i)+' '+y(v)).join(' '),
+        fill:'none',stroke:c,'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'}));
+      s.data.forEach((v,i)=>{
+        const g=el('circle',{cx:x(i),cy:y(v),r:4.5,fill:c,stroke:'var(--surface-1)','stroke-width':2});
+        svg.appendChild(g);
+      });
+    });
+    // legend: text in ink, colour only on the dot
+    document.getElementById('legend').innerHTML = D.series.map((s,i)=>
+      '<span><i class="dot" style="background:'+col(i)+'"></i>'+s.name.replace('claude-','')+'</span>').join('');
+    // crosshair + tooltip
+    const cross=el('line',{y1:P.t,y2:P.t+ih,stroke:'var(--text-muted)','stroke-width':1,'stroke-dasharray':'3 3',opacity:0});
+    svg.appendChild(cross);
+    svg.addEventListener('mousemove',ev=>{
+      const r=svg.getBoundingClientRect();
+      const px=(ev.clientX-r.left)*(W/r.width);
+      let i=Math.round((px-P.l)/(iw/Math.max(1,D.days.length-1)));
+      i=Math.max(0,Math.min(D.days.length-1,i));
+      cross.setAttribute('x1',x(i));cross.setAttribute('x2',x(i));cross.setAttribute('opacity',1);
+      tip.style.display='block';tip.style.left=(ev.clientX+14)+'px';tip.style.top=(ev.clientY+14)+'px';
+      tip.innerHTML='<b>'+D.days[i]+'</b><br>'+D.series.map((s,si)=>
+        '<span style="display:inline-flex;align-items:center;gap:.35rem"><i class="dot" style="background:'
+        +col(si)+'"></i>'+s.name.replace('claude-','')+': '+s.data[i].toLocaleString()+'</span>').join('<br>');
+    });
+    svg.addEventListener('mouseleave',()=>{tip.style.display='none';cross.setAttribute('opacity',0);});
+  })();
+  </script>
+  {% else %}<p class="muted">No token data for this filter.</p>{% endif %}
+</div>
+
+<div class="card">
+  <h2>Activity breakdown
+    <span class="badge">{{ activity.classified }} of {{ activity.total }} turns classified ({{ activity.pct }}%)</span>
+  </h2>
+  <div class="sub">Only classified turns appear below. This is a small sample of
+    all traffic — read it as indicative, not representative.</div>
+  {% set mx = activity.buckets|map(attribute='count')|max %}
+  {% for b in activity.buckets %}
+  <div style="display:flex;align-items:center;gap:.8rem;margin-bottom:.35rem">
+    <div style="width:130px;color:var(--text-secondary);font-size:13px">{{ b.name.replace('_',' ') }}</div>
+    <div style="flex:1;background:var(--surface-0);border-radius:4px;height:16px">
+      <div style="width:{{ (100*b.count/mx) if mx else 0 }}%;height:100%;background:var(--series-1);border-radius:4px"></div>
+    </div>
+    <div class="num" style="width:44px;font-variant-numeric:tabular-nums">{{ b.count }}</div>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="card">
+  <h2>Sessions</h2>
+  <div class="sub">Most recent first. Click a session to read and tag it.</div>
+  <div class="scroll">
+  <table>
+    <thead><tr>
+      <th>Session</th>{% if not selected_user %}<th>User</th>{% endif %}
+      <th>Started</th><th class="num">Turns</th><th class="num">Billable</th>
+      <th class="num">Cache read</th><th>Tagged</th>
+    </tr></thead>
+    <tbody>
+    {% for s in sessions %}
+      <tr>
+        <td><a href="{{ url_for('tag_detail', session_id=s.session_id) }}">{{ s.session_id[:8] }}…</a></td>
+        {% if not selected_user %}<td class="muted">{{ s.user[:8] ~ '…' if s.user else '—' }}</td>{% endif %}
+        <td class="muted">{{ s.started.strftime('%Y-%m-%d %H:%M') if s.started else '—' }}</td>
+        <td class="num">{{ s.turns or 0 }}</td>
+        <td class="num">{{ s.billable|n }}</td>
+        <td class="num">{{ s.cache_read|n }}</td>
+        <td>{{ s.tagged or '—' }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

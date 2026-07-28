@@ -1,0 +1,201 @@
+"""Hardcoded dashboard queries. POC: no query builder, no abstraction --
+each function is one fixed SQL string.
+
+THE ONE RULE THAT MATTERS HERE: every token query joins raw_data and filters
+`split_part(path,'?',1) = '/v1/messages'`. token_counters contains 144 rows
+from /v1/messages/count_tokens and claude.ai web-app calls that are NOT real
+turns. They carry zero tokens (so sums are unaffected) but they DO inflate
+count(*). Dropping the filter silently overcounts turns by 144.
+"""
+
+# Every query below builds on this. Kept as one string rather than a helper so
+# each query stays readable as plain SQL.
+REAL_TURNS = """
+    from token_counters tc
+    join raw_data r on r.id = tc.raw_id
+    where split_part(r.path, '?', 1) = '/v1/messages'
+"""
+
+BUCKETS = ["research", "development", "debugging", "planning_design",
+           "operations", "administration", "unclassified"]
+
+
+def _user_clause(user):
+    return "" if not user else " and tc.session_id in (select session_id from sessions where account_user = %(user)s)"
+
+
+def totals(cur, user=None):
+    cur.execute(f"""
+        select coalesce(sum(tc.input_tokens + tc.output_tokens), 0) as billable,
+               coalesce(sum(tc.cache_read_tokens), 0) as cache_read,
+               coalesce(sum(tc.cache_creation_tokens), 0) as cache_creation,
+               count(*) as turns,
+               count(distinct tc.session_id) as sessions
+        {REAL_TURNS} {_user_clause(user)}
+    """, {"user": user})
+    b, cr, cc, turns, sessions = cur.fetchone()
+    total = b + cr + cc
+    return {
+        "billable": b, "cache_read": cr, "cache_creation": cc,
+        "total": total, "turns": turns, "sessions": sessions,
+        # The headline insight: cache-read dwarfs billable ~188:1.
+        "cache_ratio": round(cr / b, 1) if b else 0,
+        "cache_pct": round(100.0 * cr / total, 1) if total else 0,
+    }
+
+
+def top_model(cur, user=None):
+    cur.execute(f"""
+        select tc.model, count(*) c
+        {REAL_TURNS} and tc.model is not null {_user_clause(user)}
+        group by 1 order by 2 desc limit 1
+    """, {"user": user})
+    row = cur.fetchone()
+    return row[0] if row else "-"
+
+
+def tokens_over_time(cur, user=None):
+    """One line per model, by day. Billable only -- cache_read is ~200x larger
+    and would flatten every other series into the axis. It gets its own tile;
+    a second y-axis is never the answer."""
+    cur.execute(f"""
+        select tc.ts::date as d, tc.model,
+               sum(tc.input_tokens + tc.output_tokens) as tokens
+        {REAL_TURNS} and tc.model is not null and tc.ts is not null {_user_clause(user)}
+        group by 1, 2 order by 1
+    """, {"user": user})
+    rows = cur.fetchall()
+    days = sorted({str(r[0]) for r in rows})
+    models = sorted({r[1] for r in rows})
+    by = {(str(d), m): t for d, m, t in rows}
+    return {
+        "days": days,
+        "series": [{"name": m, "data": [by.get((d, m), 0) for d in days]} for m in models],
+    }
+
+
+def users(cur):
+    cur.execute("""
+        select s.account_user,
+               count(distinct s.session_id) sessions,
+               coalesce(sum(tc.input_tokens + tc.output_tokens), 0) billable
+        from sessions s
+        left join token_counters tc on tc.session_id = s.session_id
+        left join raw_data r on r.id = tc.raw_id
+        where s.account_user is not null
+          and (r.id is null or split_part(r.path, '?', 1) = '/v1/messages')
+        group by 1 order by 3 desc
+    """)
+    return [{"id": u, "sessions": s, "billable": b} for u, s, b in cur.fetchall()]
+
+
+def sessions_list(cur, user=None, limit=200):
+    cur.execute(f"""
+        select s.session_id, s.account_user, s.started_at, s.turn_count,
+               coalesce(sum(tc.input_tokens + tc.output_tokens), 0) billable,
+               coalesce(sum(tc.cache_read_tokens), 0) cache_read,
+               (select string_agg(distinct st.activity_bucket, ', ')
+                  from session_tags st where st.session_id = s.session_id) as tagged
+        from sessions s
+        left join token_counters tc on tc.session_id = s.session_id
+        left join raw_data r on r.id = tc.raw_id
+                            and split_part(r.path, '?', 1) = '/v1/messages'
+        -- ::text cast required: psycopg3's extended query protocol cannot
+        -- infer a bare parameter's type in `$1 is null`, and raises
+        -- AmbiguousParameter. Same class of bug as the jsonb_build_object
+        -- cast documented in the orchestrator design.
+        where (%(user)s::text is null or s.account_user = %(user)s::text)
+        group by 1,2,3,4 order by s.started_at desc nulls last limit {int(limit)}
+    """, {"user": user})
+    return [dict(zip(["session_id", "user", "started", "turns", "billable",
+                      "cache_read", "tagged"], r)) for r in cur.fetchall()]
+
+
+def activity_breakdown(cur, user=None):
+    """Returns counts AND the honest coverage denominator. The badge is part of
+    the data, not an optional annotation -- a 1% sample must never render as if
+    it were the population."""
+    cur.execute(f"""
+        select wf.result->0->>'bucket' as bucket, count(distinct wf.raw_id)
+        from worker_findings wf
+        where wf.worker_name = 'activity_classifier_llm'
+        group by 1
+    """)
+    counts = {b: 0 for b in BUCKETS}
+    classified = 0
+    for bucket, n in cur.fetchall():
+        if bucket in counts:
+            counts[bucket] = n
+        classified += n
+    cur.execute(f"select count(*) {REAL_TURNS}")
+    total = cur.fetchone()[0]
+    return {
+        "buckets": [{"name": b, "count": counts[b]} for b in
+                    sorted(BUCKETS, key=lambda x: -counts[x])],
+        "classified": classified, "total": total,
+        "pct": round(100.0 * classified / total, 1) if total else 0,
+    }
+
+
+def session_detail(cur, session_id):
+    cur.execute("""
+        select s.session_id, s.account_user, s.started_at, s.updated_at, s.turn_count
+        from sessions s where s.session_id = %s
+    """, (session_id,))
+    row = cur.fetchone()
+    if not row:
+        return None
+    cur.execute(f"""
+        select coalesce(sum(tc.input_tokens + tc.output_tokens), 0),
+               coalesce(sum(tc.cache_read_tokens), 0), count(*)
+        {REAL_TURNS} and tc.session_id = %(sid)s
+    """, {"sid": session_id})
+    billable, cache_read, turns = cur.fetchone()
+    cur.execute("""
+        select position, role, content from session_messages
+        where session_id = %s order by position limit 40
+    """, (session_id,))
+    msgs = []
+    for pos, role, content in cur.fetchall():
+        blocks = content.get("content") if isinstance(content, dict) else None
+        text = ""
+        if isinstance(blocks, list):
+            text = "\n".join(b.get("text", "") for b in blocks
+                             if isinstance(b, dict) and b.get("type") == "text")
+        msgs.append({"position": pos, "role": role, "text": text[:2000]})
+    cur.execute("""
+        select tagged_by, activity_bucket, task_id, notes, updated_at
+        from session_tags where session_id = %s order by updated_at desc
+    """, (session_id,))
+    tags = [dict(zip(["tagged_by", "bucket", "task_id", "notes", "updated"], r))
+            for r in cur.fetchall()]
+    return {
+        "session_id": row[0], "user": row[1], "started": row[2],
+        "updated": row[3], "turn_count": row[4],
+        "billable": billable, "cache_read": cache_read, "turns": turns,
+        "messages": msgs, "tags": tags,
+    }
+
+
+def save_tag(cur, session_id, tagged_by, bucket, task_id, notes):
+    cur.execute("""
+        insert into session_tags (session_id, tagged_by, activity_bucket, task_id, notes)
+        values (%s, %s, %s, %s, %s)
+        on conflict (session_id, tagged_by) do update
+        set activity_bucket = excluded.activity_bucket,
+            task_id = excluded.task_id,
+            notes = excluded.notes,
+            updated_at = now()
+    """, (session_id, tagged_by, bucket, task_id or None, notes or None))
+
+
+def untagged_sessions(cur, limit=200):
+    cur.execute("""
+        select s.session_id, s.account_user, s.started_at, s.turn_count,
+               exists(select 1 from session_tags st where st.session_id = s.session_id) as is_tagged
+        from sessions s
+        order by is_tagged asc, s.started_at desc nulls last
+        limit %s
+    """, (limit,))
+    return [dict(zip(["session_id", "user", "started", "turns", "is_tagged"], r))
+            for r in cur.fetchall()]
