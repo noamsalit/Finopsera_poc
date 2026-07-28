@@ -749,3 +749,29 @@ def test_ingest_does_not_enqueue_for_non_message_call(dsn):
     _drain_queue()
     store.ingest(non_message_rec, dsn)
     assert _drain_queue() == []
+
+
+def test_nul_bytes_in_captured_content_do_not_lose_the_turn(dsn):
+    """Real traffic contains \\u0000 -- a Read of a binary file lands verbatim
+    in a tool_result. Postgres cannot store it in text/jsonb, and before
+    strip_nuls that rejected the whole write: the shell row was already
+    committed, dedup then failed, so raw_data.data stayed NULL and the content
+    was stored nowhere. dedup_complete stayed false too, so every redelivery
+    failed identically -- a permanent loss, not a retryable one. 35 of 99
+    message turns were lost this way in a single day."""
+    import copy
+    rec = copy.deepcopy(FIRST_TURN)
+    rec["response"]["headers"]["request-id"] = "req_TEST_NUL"
+    rec["request"]["body"]["messages"][0]["content"] = "before\x00after"
+
+    result = store.ingest(rec, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select dedup_complete from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is True, "turn must complete, not fail on the NUL"
+        cur.execute(
+            "select content::text from session_messages where first_seen_raw_id=%s order by position",
+            (result["raw_id"],))
+        stored = " ".join(r[0] for r in cur.fetchall())
+    assert "beforeafter" in stored   # NUL stripped, surrounding text kept
+    assert "\\u0000" not in stored

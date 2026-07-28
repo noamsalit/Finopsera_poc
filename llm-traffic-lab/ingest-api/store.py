@@ -234,12 +234,45 @@ def log_event(level: str, source: str, event: str, message: str = "",
                          "%s/%s/%s %s", exc, level, source, event, message)
 
 
+def strip_nuls(value):
+    """Remove NUL (\\u0000) characters from every string in a captured record.
+
+    Postgres `text`/`jsonb` cannot represent \\u0000 -- it rejects the whole
+    statement with `unsupported Unicode escape sequence: \\u0000 cannot be
+    converted to text`. Real captured traffic contains them: a Read of a
+    binary file lands verbatim in a tool_result, and one such turn poisons
+    every write for that record.
+
+    This is not cosmetic. Without it the turn's shell row is already
+    committed while dedup then fails, so raw_data.data stays NULL and the
+    content is stored NOWHERE -- and because dedup_complete is also still
+    false, every redelivery re-enters the same block and fails identically.
+    35 of 99 message turns were lost this way in a single day before this
+    fix, silently: /ingest returned 500 and the row looked merely
+    'incomplete'.
+
+    Applied to the raw record at the very top of ingest(), which is the one
+    choke point every downstream write flows through (parse_record,
+    reconstruct_response, and all the Jsonb() writes read from `rec`).
+    Strings without a NUL are returned unchanged, so the common path only
+    pays the walk, not a copy.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {k: strip_nuls(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_nuls(v) for v in value]
+    return value
+
+
 def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
     """Insert one captured record: sessions + raw_data shell + the dedup
     tables + token_counters. Never lets a shape/schema problem drop the
     turn -- see docs/superpowers/specs/2026-07-19-raw-data-dedup-design.md
     ("a turn always gets a row, full stop"). Raises only on a real DB
     connectivity failure, after one reconnect attempt, same as before."""
+    rec = strip_nuls(rec)
     meta = record_meta(rec)
 
     def _log(severity: str, message: str) -> None:
