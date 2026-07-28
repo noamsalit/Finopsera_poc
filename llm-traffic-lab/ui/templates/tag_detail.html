@@ -39,8 +39,20 @@
 </div>
 
 <div class="card">
-  <h2>Conversation <span class="badge">first {{ d.messages|length }} messages</span></h2>
-  <div class="sub">Turn-level tagging is not built yet — the per-turn control below is a placeholder.</div>
+  <h2>Conversation
+    <span class="badge">main thread · first {{ d.messages|length }} messages</span>
+  </h2>
+  <div class="sub">Main thread only. Turn-level tagging is not built yet — the
+    per-turn control below is a placeholder.</div>
+  {% if d.hidden_msgs %}
+  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
+    {{ d.hidden_msgs }} message{{ 's' if d.hidden_msgs != 1 }} from
+    {{ d.hidden_agents }} sub-agent{{ 's' if d.hidden_agents != 1 }} are not shown.
+    They run inside this session but are separate conversations, so mixing them
+    in would read as one jumbled transcript. Their tokens are still included in
+    the totals above.
+  </div>
+  {% endif %}
   {% if not d.messages %}
     <p class="muted">No stored messages for this session. It predates the dedup cutover
       (2026-07-20) or hit the inline-fallback path, so its content lives in <code>raw_data</code> only.</p>

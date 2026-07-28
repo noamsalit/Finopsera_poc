@@ -209,9 +209,18 @@ def session_detail(cur, session_id):
         {REAL_TURNS} and tc.session_id = %(sid)s
     """, {"sid": session_id})
     billable, cache_read, turns = cur.fetchone()
+    # MAIN THREAD ONLY (agent_id is null). One session id covers many
+    # conversations -- sub-agents inherit the header -- and each one numbers
+    # its own positions from 0. Ordering the whole session by position
+    # therefore INTERLEAVES them: every agent's message 0, then every agent's
+    # message 1, and so on. A tagger would read the main thread, a web search
+    # and a status monitor shuffled together as if they were one conversation.
+    #
+    # This query was accidentally correct before agent scoping existed, because
+    # only one conversation ever occupied the log.
     cur.execute("""
         select position, role, content from session_messages
-        where session_id = %s order by position limit 40
+        where session_id = %s and agent_id is null order by position limit 40
     """, (session_id,))
     msgs = []
     for pos, role, content in cur.fetchall():
@@ -221,6 +230,13 @@ def session_detail(cur, session_id):
             text = "\n".join(b.get("text", "") for b in blocks
                              if isinstance(b, dict) and b.get("type") == "text")
         msgs.append({"position": pos, "role": role, "text": text[:2000]})
+    # Reported so the omission is visible rather than silent -- a tagger
+    # should know the transcript is a subset, not the whole session.
+    cur.execute("""
+        select count(*), count(distinct agent_id) from session_messages
+        where session_id = %s and agent_id is not null
+    """, (session_id,))
+    hidden_msgs, hidden_agents = cur.fetchone()
     cur.execute("""
         select tagged_by, activity_bucket, task_id, notes, updated_at
         from session_tags where session_id = %s order by updated_at desc
@@ -232,6 +248,7 @@ def session_detail(cur, session_id):
         "updated": row[3], "turn_count": row[4],
         "billable": billable, "cache_read": cache_read, "turns": turns,
         "messages": msgs, "tags": tags,
+        "hidden_msgs": hidden_msgs, "hidden_agents": hidden_agents,
     }
 
 
