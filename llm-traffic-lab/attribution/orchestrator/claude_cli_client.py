@@ -52,8 +52,17 @@ class ClaudeCliClient:
             f"{prompt}\n\nRespond with ONLY a single JSON object matching "
             f"this schema, no other text:\n{json.dumps(schema)}"
         )
+        # The prompt goes on STDIN, not argv. Passing it as a command-line
+        # argument raises `[Errno 7] Argument list too long` once the prompt
+        # exceeds the OS ARG_MAX (~128KB on Linux) -- and a single turn's
+        # conversation text routinely does: a backfill over historical turns
+        # hit this on 44 of 200 turns (22%). It had not yet fired in
+        # production only because the orchestrator had processed just 84
+        # turns, all small deduped session_messages rows. It would have
+        # started failing silently as soon as coverage grew.
         completed = subprocess.run(
-            ["claude", "-p", full_prompt, "--output-format", "json", "--model", model],
+            ["claude", "-p", "--output-format", "json", "--model", model],
+            input=full_prompt,
             env=_cli_subprocess_env(),
             capture_output=True, text=True, timeout=120,
         )

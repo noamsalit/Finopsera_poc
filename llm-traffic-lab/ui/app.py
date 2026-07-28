@@ -184,9 +184,12 @@ def ask_claude(question):
     prompt = f"{SCHEMA_SKILL}\n\nQuestion: {question}\n\nSQL:"
     env = {k: v for k, v in os.environ.items()
            if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")}
+    # Prompt on STDIN, not argv -- argv raises `[Errno 7] Argument list too
+    # long` past ARG_MAX (~128KB). The schema block below is already sizeable
+    # and a long question would push it over.
     out = subprocess.run(
-        ["claude", "-p", prompt, "--output-format", "json"],
-        env=env, capture_output=True, text=True, timeout=120,
+        ["claude", "-p", "--output-format", "json"],
+        input=prompt, env=env, capture_output=True, text=True, timeout=120,
     )
     try:
         sql = json.loads(out.stdout)["result"].strip()
