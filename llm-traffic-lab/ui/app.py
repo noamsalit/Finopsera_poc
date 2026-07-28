@@ -89,6 +89,7 @@ def dashboard():
             users=queries.users(cur),
             sessions=queries.sessions_list(cur, user, limit=100),
             activity=queries.activity_breakdown(cur, user),
+            agents=queries.agent_split(cur, user),
         )
     return render_template("dashboard.html", selected_user=user, **data)
 
@@ -130,11 +131,11 @@ Code traffic by writing ONE SQL SELECT query.
 TABLES:
   sessions(session_id pk, account_user, started_at, updated_at, turn_count,
            classification jsonb, task_ids jsonb)
-  raw_data(id pk, session_id, captured_at, path, data jsonb, dedup_complete)
-  token_counters(raw_id, session_id, turn_index, ts, model, stop_reason,
+  raw_data(id pk, session_id, agent_id, captured_at, path, data jsonb, dedup_complete)
+  token_counters(raw_id, session_id, agent_id, turn_index, ts, model, stop_reason,
            input_tokens, output_tokens, thinking_tokens,
            cache_read_tokens, cache_creation_tokens)
-  session_messages(session_id, position, role, content jsonb, first_seen_raw_id)
+  session_messages(session_id, agent_id, position, role, content jsonb, first_seen_raw_id)
   worker_findings(raw_id, session_id, scope, worker_name, target, result jsonb)
   session_tags(session_id, activity_bucket, task_id, notes, tagged_by)
   logs(ts, level, source, event, session_id, raw_id, message, context)
@@ -148,8 +149,15 @@ CRITICAL FACTS -- ignoring these produces wrong answers:
 * cache_read_tokens dwarfs everything (~1.02B vs 5.4M billable). "Billable" =
   input_tokens + output_tokens. Say which you mean.
 * output_tokens INCLUDES thinking_tokens. Never add them together.
-* Only ~68 of 6553 turns have activity classification (~1%). Never present
-  classification as if it covered everything -- always state the coverage.
+* agent_id identifies Claude Code SUB-AGENTS (web search, task agents, status
+  monitors) that share one session_id. NULL means the MAIN THREAD -- a real
+  value, not missing. Sub-agents are ~43% of billable tokens and run
+  cache-cold. Caveat: rows deduped before agent_id was captured also have NULL
+  but are genuinely unknown; those are the ones where data ? 'request' is false.
+* Classification coverage differs sharply by worker: tool_use_fingerprint
+  covers ~3518 turns (~54%), activity_classifier_llm only ~330 (~5%). Never
+  merge them into one coverage number, and always state which worker and what
+  coverage a classification answer is based on.
 * worker_name 'ticket_correlator_llm' has produced ZERO findings (missing Jira
   credentials). Its absence is a config gap, not a finding.
 * raw_data holds ~21k non-conversation telemetry rows. Filter by path.
