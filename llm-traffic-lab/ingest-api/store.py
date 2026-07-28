@@ -149,13 +149,21 @@ def is_dedup_complete(cur, raw_id: int) -> bool:
     return bool(row and row[0])
 
 
-def finalize_dedup(cur, raw_id: int, session_id: Optional[str], history_upto_pos, response_msg_pos,
-                    ts, model: Optional[str], stop_reason: Optional[str], message_id: Optional[str],
-                    usage: dict) -> None:
+def finalize_dedup(cur, raw_id: int, history_upto_pos, response_msg_pos) -> None:
+    """Marks this record's dedup work done. Runs for EVERY ingested record,
+    including non-message telemetry -- which is exactly why the
+    token_counters insert no longer lives here (see insert_token_counters)."""
     cur.execute(
         "update raw_data set history_upto_pos=%s, response_msg_pos=%s, dedup_complete=true where id=%s",
         (history_upto_pos, response_msg_pos, raw_id),
     )
+
+
+def insert_token_counters(cur, raw_id: int, session_id: Optional[str], ts,
+                           model: Optional[str], stop_reason: Optional[str],
+                           message_id: Optional[str], usage: dict) -> None:
+    """One row per real conversation turn. Caller MUST gate this on
+    is_message_call() -- see the call site in ingest()."""
     turn_index = None
     if session_id:
         cur.execute("select turn_count from sessions where session_id=%s", (session_id,))
@@ -352,14 +360,33 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     # already_complete=True at the top of ingest() and
                     # skips this whole block, so a normally-completing
                     # turn still only bumps once, exactly as before.
+                    # bump_turn_count must run BEFORE insert_token_counters:
+                    # the latter reads sessions.turn_count to derive
+                    # turn_index, so it needs the post-bump value.
                     if is_message_call(meta["path"], meta["status"]):
                         bump_turn_count(cur, meta["session_id"])
+                        # Gated on is_message_call for the same reason the
+                        # bump above is: a token_counters row is only
+                        # meaningful for a real conversation turn. This was
+                        # previously done unconditionally inside
+                        # finalize_dedup, which runs for EVERY ingested
+                        # record (its job is marking dedup_complete) -- so
+                        # every Claude Desktop telemetry ping
+                        # (/api/event_logging/v2/batch, usage polling,
+                        # plugin lists) wrote an all-zero, model-less,
+                        # session-less counter row. That accumulated to 4156
+                        # junk rows -- 89% of the table -- silently skewing
+                        # any per-turn aggregate that didn't know to filter
+                        # `model is not null`.
+                        insert_token_counters(
+                            cur, raw_id, meta["session_id"], meta["captured_at"],
+                            parsed["request_meta"].get("model"),
+                            reconstructed.get("stop_reason"), reconstructed.get("id"),
+                            usage,
+                        )
                     finalize_dedup(
-                        cur, raw_id, meta["session_id"],
+                        cur, raw_id,
                         dedup_result["history_upto_pos"], dedup_result["response_msg_pos"],
-                        meta["captured_at"], parsed["request_meta"].get("model"),
-                        reconstructed.get("stop_reason"), reconstructed.get("id"),
-                        usage,
                     )
                 conn.commit()
 

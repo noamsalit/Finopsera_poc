@@ -228,9 +228,12 @@ def test_ingest_stores_content_inline_when_session_id_missing(dsn):
         assert data is not None
         assert data["messages"][0]["content"] == [{"type": "text", "text": "orphan turn"}]
         assert data["response_content"] == [{"type": "text", "text": "ok"}]
-        # finalize_dedup always writes a token_counters row (raw_id FK,
-        # no cascade in 001_schema.sql) regardless of session_id, and this
-        # row's session_id is NULL so the standard _cleanup(dsn) fixture
+        # insert_token_counters still writes a row here (raw_id FK, no
+        # cascade in 001_schema.sql): it's gated on is_message_call, not on
+        # session_id, and this IS a real /v1/messages turn -- it just has no
+        # session header. A token-consuming turn is worth counting even when
+        # it can't be attributed to a session. This row's session_id is NULL
+        # so the standard _cleanup(dsn) fixture
         # (keyed on session_id=SESSION) never touches it -- delete the
         # referencing rows before the raw_data row itself, or this raises
         # a foreign-key violation instead of cleaning up.
@@ -588,6 +591,27 @@ def test_count_tokens_call_bypasses_dedup_and_does_not_phantom_append(dsn):
         # turn_count only bumps for real message-producing turns
         cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2  # FIRST_TURN + SECOND_TURN only, not the count_tokens call
+
+        # ...and neither does token_counters. finalize_dedup runs for EVERY
+        # ingested record (it marks dedup_complete), and it used to do the
+        # token_counters insert unconditionally too -- so every non-message
+        # record wrote an all-zero, model-less counter row. In production
+        # that reached 4156 junk rows, 89% of the table, quietly skewing any
+        # aggregate that didn't filter `model is not null`. The insert now
+        # lives in insert_token_counters, gated on is_message_call.
+        cur.execute(
+            "select count(*) from token_counters tc join raw_data r on r.id = tc.raw_id "
+            "where r.dedupe_key = %s",
+            ("req_TEST_COUNT_TOKENS",),
+        )
+        assert cur.fetchone()[0] == 0
+
+        # the two real turns still get theirs -- the gate must not over-reach
+        cur.execute(
+            "select count(*) from token_counters tc join raw_data r on r.id = tc.raw_id "
+            "where r.dedupe_key in ('req_TEST_FIRST', 'req_TEST_SECOND')"
+        )
+        assert cur.fetchone()[0] == 2
 
 
 def test_isolated_message_append_failure_falls_back_to_inline_not_silently_lost(dsn, monkeypatch):
