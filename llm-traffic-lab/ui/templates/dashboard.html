@@ -160,7 +160,7 @@
     {% for s in sessions %}
       <tr>
         <td><a href="{{ url_for('session_view', session_id=s.session_id) }}">{{ s.session_id[:8] }}…</a></td>
-        {% if not selected_user %}<td class="muted">{{ s.user[:8] ~ '…' if s.user else '—' }}</td>{% endif %}
+        {% if not selected_user %}<td class="muted">{{ s.user_name }}</td>{% endif %}
         <td class="muted">{{ s.started.strftime('%Y-%m-%d %H:%M') if s.started else '—' }}</td>
         <td class="num">{{ s.turns or 0 }}</td>
         <td class="num">{{ s.billable|n }}</td>
