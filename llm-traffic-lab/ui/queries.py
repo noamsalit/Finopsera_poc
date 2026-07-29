@@ -103,6 +103,8 @@ def strip_injected(text):
     return text.strip()
 
 
+CLASSIFIERS = ["tool_use_fingerprint", "activity_classifier_llm"]
+
 BUCKETS = ["research", "development", "debugging", "planning_design",
            "operations", "administration", "unclassified"]
 
@@ -360,8 +362,14 @@ def session_activity(cur, session_id):
     by_worker = {}
     for worker, bucket, n in cur.fetchall():
         by_worker.setdefault(worker, {})[bucket or "unknown"] = n
+
+    # Always emit a row per known worker, even with no findings. Omitting the
+    # empty one makes "this worker did not run on this session" look identical
+    # to "this worker does not exist" -- and the LLM classifier has only been
+    # run on 23 of 68 sessions, so its absence is the common case, not an error.
     out = []
-    for worker, counts in sorted(by_worker.items()):
+    for worker in CLASSIFIERS:
+        counts = by_worker.get(worker, {})
         total = sum(counts.values())
         out.append({
             "worker": worker,
@@ -369,6 +377,14 @@ def session_activity(cur, session_id):
             "buckets": [{"name": b, "n": n, "pct": round(100.0 * n / total, 1)}
                         for b, n in sorted(counts.items(), key=lambda x: -x[1])],
         })
+    # Any worker we did not anticipate still shows up rather than being dropped.
+    for worker, counts in sorted(by_worker.items()):
+        if worker in CLASSIFIERS:
+            continue
+        total = sum(counts.values())
+        out.append({"worker": worker, "turns": total,
+                    "buckets": [{"name": b, "n": n, "pct": round(100.0 * n / total, 1)}
+                                for b, n in sorted(counts.items(), key=lambda x: -x[1])]})
     return out
 
 
