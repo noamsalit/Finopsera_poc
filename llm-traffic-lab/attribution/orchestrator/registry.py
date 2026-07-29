@@ -44,7 +44,15 @@ class TicketCorrelatorWorker:
 
     def run(self, pieces, tool_calls, session_id):
         jira_user = os.environ.get("JIRA_USER", "")
-        statuses = [s.strip() for s in os.environ.get("JIRA_STATUSES", "In Progress").split(",")]
+        # "In Progress" alone was too narrow to be a useful default: on a board
+        # where work is picked up straight from the backlog, every open ticket
+        # sits in "To Do", the shortlist comes back empty, and correlate()
+        # short-circuits to [] -- so the feature silently does nothing rather
+        # than failing visibly. Verified against the live instance: assignee +
+        # "In Progress" returned 0 candidates, assignee + "To Do" returned 13.
+        # Override via JIRA_STATUSES.
+        statuses = [s.strip() for s in
+                    os.environ.get("JIRA_STATUSES", "To Do,In Progress").split(",")]
         candidates = get_jira_candidates(jira_user, statuses)
         return self._correlator.correlate(pieces, candidates)
 
