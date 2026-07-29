@@ -36,9 +36,50 @@
 
 <div class="tiles">
   <div class="tile"><div class="v">{{ d.turns }}</div><div class="l">Turns</div></div>
-  <div class="tile"><div class="v">{{ d.billable|n }}</div><div class="l">Billable</div></div>
-  <div class="tile"><div class="v">{{ d.cache_read|n }}</div><div class="l">Cache read</div></div>
+  <div class="tile"><div class="v">${{ '%.2f'|format(d.tokens.total_cost) }}</div><div class="l">Est. cost</div></div>
+  <div class="tile"><div class="v">{{ d.tokens.total_tokens|n }}</div><div class="l">Total tokens</div></div>
   <div class="tile"><div class="v" style="font-size:15px">{{ d.started.strftime('%Y-%m-%d %H:%M') if d.started else '—' }}</div><div class="l">Started</div></div>
+</div>
+
+<div class="card">
+  <h2>Token &amp; cost breakdown</h2>
+  <!-- Tokens and cost deliberately sit side by side. The four components bill at
+       very different rates, so the largest token count is usually not the
+       largest line on the bill -- showing only one of the two columns is what
+       made the old "Billable" figure misleading. The bar encodes share of COST,
+       since that is the question the page is asked. -->
+  <div class="sub">Rates differ per component: output bills at the model's output
+    rate, cache reads at 0.10x its input rate, cache writes at 1.25x. So tokens
+    and cost do not track each other.</div>
+  <div class="scroll"><table>
+    <thead><tr>
+      <th></th><th class="num">Tokens</th><th class="num">Cost</th>
+      <th style="width:30%">Share of cost</th><th class="num">%</th>
+    </tr></thead>
+    <tbody>
+    {% for r in d.tokens.rows %}
+      <tr>
+        <td>{{ r.name }}<div class="muted" style="font-size:11.5px">{{ r.note }}</div></td>
+        <td class="num">{{ r.tokens|n }}</td>
+        <td class="num">${{ '%.2f'|format(r.cost) }}</td>
+        <td>
+          <div style="background:var(--surface-0);border:1px solid var(--border);
+                      border-radius:4px;height:12px;overflow:hidden">
+            <div style="width:{{ r.cost_pct }}%;height:100%;background:var(--series-1);
+                        border-radius:4px"></div>
+          </div>
+        </td>
+        <td class="num">{{ r.cost_pct }}%</td>
+      </tr>
+    {% endfor %}
+      <tr>
+        <td style="font-weight:620">Total</td>
+        <td class="num" style="font-weight:620">{{ d.tokens.total_tokens|n }}</td>
+        <td class="num" style="font-weight:620">${{ '%.2f'|format(d.tokens.total_cost) }}</td>
+        <td></td><td></td>
+      </tr>
+    </tbody>
+  </table></div>
 </div>
 
 <div class="card">

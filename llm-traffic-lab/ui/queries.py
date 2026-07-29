@@ -182,27 +182,24 @@ def users(cur):
 
 
 def sessions_list(cur, user=None, limit=200):
+    """Dashboard list: cost only. The token columns moved to the session page --
+    on a list, `input+output` next to `cache read` invited reading the first as
+    "the bill", when it is ~15% of it."""
     cur.execute(f"""
         select s.session_id, s.account_user, s.started_at, s.turn_count,
-               coalesce(sum(tc.input_tokens + tc.output_tokens), 0) billable,
-               coalesce(sum(tc.cache_read_tokens), 0) cache_read,
-               (select string_agg(distinct st.activity_bucket, ', ')
-                  from session_tags st where st.session_id = s.session_id) as tagged
+               coalesce({_cost_sql()}, 0) as cost_usd
         from sessions s
         left join token_counters tc on tc.session_id = s.session_id
         left join raw_data r on r.id = tc.raw_id
                             and split_part(r.path, '?', 1) = '/v1/messages'
-        -- ::text cast required: psycopg3's extended query protocol cannot
-        -- infer a bare parameter's type in `$1 is null`, and raises
-        -- AmbiguousParameter. Same class of bug as the jsonb_build_object
-        -- cast documented in the orchestrator design.
         where (%(user)s::text is null or s.account_user = %(user)s::text)
         group by 1,2,3,4 order by s.started_at desc nulls last limit {int(limit)}
     """, {"user": user})
-    rows = [dict(zip(["session_id", "user", "started", "turns", "billable",
-                      "cache_read", "tagged"], r)) for r in cur.fetchall()]
+    rows = [dict(zip(["session_id", "user", "started", "turns", "cost_usd"], r))
+            for r in cur.fetchall()]
     for row in rows:
         row["user_name"] = display_user(row["user"])
+        row["cost_usd"] = float(row["cost_usd"] or 0)
     return rows
 
 
@@ -340,7 +337,54 @@ def session_detail(cur, session_id):
         "hidden_msgs": hidden_msgs, "hidden_agents": hidden_agents,
         "missing_turns": missing_turns,
         "activity": session_activity(cur, session_id),
+        "tokens": session_token_breakdown(cur, session_id),
     }
+
+
+def session_token_breakdown(cur, session_id):
+    """Per-component tokens and cost for one session.
+
+    Split out because the four components are billed at very different rates:
+    output at the output rate, input at the input rate, cache reads at 0.10x
+    input, cache writes at 1.25x input. A single "billable" figure hides that
+    cache reads are the majority of a real bill.
+
+    Rates are per model and a session can span models, so each component's cost
+    is summed per row rather than derived from the session's token totals.
+    """
+    rate_case = lambda field, kind: "sum(tc.{} * (case {} else 0 end))".format(
+        field,
+        " ".join(f"when tc.model = '{m}' then {r[kind]}" for m, r in PRICING.items()))
+    cur.execute(f"""
+        select coalesce(sum(tc.input_tokens), 0),
+               coalesce({rate_case('input_tokens', 'in')}, 0) / 1000000.0,
+               coalesce(sum(tc.output_tokens), 0),
+               coalesce({rate_case('output_tokens', 'out')}, 0) / 1000000.0,
+               coalesce(sum(tc.thinking_tokens), 0),
+               coalesce(sum(tc.cache_read_tokens), 0),
+               coalesce({rate_case('cache_read_tokens', 'in')}, 0)
+                 * {CACHE_READ_MULTIPLIER} / 1000000.0,
+               coalesce(sum(tc.cache_creation_tokens), 0),
+               coalesce({rate_case('cache_creation_tokens', 'in')}, 0)
+                 * {CACHE_WRITE_MULTIPLIER} / 1000000.0
+        {REAL_TURNS} and tc.session_id = %(sid)s
+    """, {"sid": session_id})
+    (inp, inp_c, out, out_c, think, cr, cr_c, cw, cw_c) = cur.fetchone()
+    rows = [
+        {"name": "Input", "note": "fresh prompt tokens",
+         "tokens": inp, "cost": float(inp_c or 0)},
+        {"name": "Output", "note": f"includes {think:,} thinking tokens",
+         "tokens": out, "cost": float(out_c or 0)},
+        {"name": "Cache read", "note": "resent history served from cache, 0.10x input rate",
+         "tokens": cr, "cost": float(cr_c or 0)},
+        {"name": "Cache write", "note": "writing the cache, 1.25x input rate",
+         "tokens": cw, "cost": float(cw_c or 0)},
+    ]
+    total_cost = sum(r["cost"] for r in rows)
+    total_tokens = sum(r["tokens"] for r in rows)
+    for r in rows:
+        r["cost_pct"] = round(100.0 * r["cost"] / total_cost, 1) if total_cost else 0.0
+    return {"rows": rows, "total_cost": total_cost, "total_tokens": total_tokens}
 
 
 def session_activity(cur, session_id):

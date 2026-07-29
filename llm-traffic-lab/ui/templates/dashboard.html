@@ -148,13 +148,12 @@
 
 <div class="card">
   <h2>Sessions</h2>
-  <div class="sub">Most recent first. Click a session to read and tag it.</div>
+  <div class="sub">Most recent first. Click a session for its conversation and cost breakdown.</div>
   <div class="scroll">
   <table>
     <thead><tr>
       <th>Session</th>{% if not selected_user %}<th>User</th>{% endif %}
-      <th>Started</th><th class="num">Turns</th><th class="num">Billable</th>
-      <th class="num">Cache read</th><th>Tagged</th>
+      <th>Started</th><th class="num">Turns</th><th class="num">Cost</th>
     </tr></thead>
     <tbody>
     {% for s in sessions %}
@@ -163,9 +162,7 @@
         {% if not selected_user %}<td class="muted">{{ s.user_name }}</td>{% endif %}
         <td class="muted">{{ s.started.strftime('%Y-%m-%d %H:%M') if s.started else '—' }}</td>
         <td class="num">{{ s.turns or 0 }}</td>
-        <td class="num">{{ s.billable|n }}</td>
-        <td class="num">{{ s.cache_read|n }}</td>
-        <td>{{ s.tagged or '—' }}</td>
+        <td class="num">${{ '%.2f'|format(s.cost_usd) }}</td>
       </tr>
     {% endfor %}
     </tbody>
