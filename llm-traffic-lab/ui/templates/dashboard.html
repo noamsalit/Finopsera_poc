@@ -23,7 +23,6 @@
   <div class="tile"><div class="v">{{ totals.turns|n }}</div><div class="l">Turns</div></div>
   <div class="tile"><div class="v">{{ totals.sessions }}</div><div class="l">Sessions</div></div>
   <div class="tile"><div class="v">{{ top_model.replace('claude-','') }}</div><div class="l">Top model</div></div>
-  <div class="tile"><div class="v">{{ agents.sub_pct }}%</div><div class="l">Sub-agent spend</div></div>
 </div>
 
 <div class="card">
@@ -145,56 +144,6 @@
   })();
   </script>
   {% else %}<p class="muted">No token data for this filter.</p>{% endif %}
-</div>
-
-<div class="card">
-  <h2>Main thread vs sub-agents
-    <span class="badge">{{ agents.attributed_pct }}% of turns attributed</span>
-  </h2>
-  <div class="sub">Claude Code runs sub-agents (web search, task agents, status
-    monitors) inside the same session, so they share one session id —
-    {{ agents.distinct_agents }} distinct agents seen here. They are billed the
-    same but run cache-cold, which is where the cost difference comes from.</div>
-
-  <div class="scroll"><table>
-    <thead><tr><th></th><th class="num">Turns</th><th class="num">Billable</th>
-      <th class="num">Cache read</th><th class="num">Cache ratio</th></tr></thead>
-    <tbody>
-      <tr>
-        <td><i class="dot" style="background:var(--series-1);display:inline-block;margin-right:.45rem"></i>Main thread</td>
-        <td class="num">{{ agents.main.turns }}</td>
-        <td class="num">{{ agents.main.billable|n }}</td>
-        <td class="num">{{ agents.main.cache_read|n }}</td>
-        <td class="num">{{ agents.main.cache_ratio }}:1</td>
-      </tr>
-      <tr>
-        <td><i class="dot" style="background:var(--series-2);display:inline-block;margin-right:.45rem"></i>Sub-agents</td>
-        <td class="num">{{ agents.sub_agent.turns }}</td>
-        <td class="num">{{ agents.sub_agent.billable|n }}</td>
-        <td class="num">{{ agents.sub_agent.cache_read|n }}</td>
-        <td class="num">{{ agents.sub_agent.cache_ratio }}:1</td>
-      </tr>
-    </tbody>
-  </table></div>
-
-  <div style="margin-top:.9rem">
-    <div class="muted" style="font-size:12px;margin-bottom:.3rem">Share of billable tokens</div>
-    <div style="height:14px;border-radius:4px;overflow:hidden;display:flex;gap:2px">
-      <div style="width:{{ 100 - agents.sub_pct }}%;background:var(--series-1)"></div>
-      <div style="width:{{ agents.sub_pct }}%;background:var(--series-2)"></div>
-    </div>
-    <div class="legend" style="margin-top:.5rem">
-      <span><i class="dot" style="background:var(--series-1)"></i>main thread {{ 100 - agents.sub_pct }}%</span>
-      <span><i class="dot" style="background:var(--series-2)"></i>sub-agents {{ agents.sub_pct }}%</span>
-    </div>
-  </div>
-  {% if agents.unknown_turns %}
-  <div class="muted" style="font-size:12px;margin-top:.7rem">
-    {{ agents.unknown_turns }} of {{ agents.total_turns }} turns are excluded: they were
-    deduped before agent_id was captured, so their headers no longer exist. NULL
-    there means unknown, not main thread — folding them in would overstate it.
-  </div>
-  {% endif %}
 </div>
 
 <div class="card">

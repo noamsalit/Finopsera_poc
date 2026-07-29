@@ -219,48 +219,6 @@ def activity_breakdown(cur, user=None):
     }
 
 
-def agent_split(cur, user=None):
-    """Main thread vs sub-agents.
-
-    NULL agent_id means the main thread -- but ONLY for rows whose headers we
-    actually stored (the verbatim, pre-dedup-cutover shape, `data ? 'request'`).
-    Post-cutover rows were deduped before agent_id existed, so their headers
-    are gone and NULL there means "unknown", not "main thread". Folding those
-    into main-thread would overstate it, so they are reported as their own
-    bucket and excluded from the percentage.
-    """
-    cur.execute(f"""
-        select case
-                 when tc.agent_id is not null then 'sub_agent'
-                 when r.data ? 'request' then 'main'
-                 else 'unknown' end as kind,
-               count(*) turns,
-               coalesce(sum(tc.input_tokens + tc.output_tokens), 0) billable,
-               coalesce(sum(tc.cache_read_tokens), 0) cache_read
-        {REAL_TURNS} {_user_clause(user)}
-        group by 1
-    """, {"user": user})
-    out = {k: {"turns": 0, "billable": 0, "cache_read": 0} for k in ("main", "sub_agent", "unknown")}
-    for kind, turns, billable, cache_read in cur.fetchall():
-        out[kind] = {"turns": turns, "billable": billable, "cache_read": cache_read}
-    known = out["main"]["billable"] + out["sub_agent"]["billable"]
-    out["sub_pct"] = round(100.0 * out["sub_agent"]["billable"] / known, 1) if known else 0
-    total_turns = sum(out[k]["turns"] for k in ("main", "sub_agent", "unknown"))
-    out["attributed_pct"] = round(100.0 * (total_turns - out["unknown"]["turns"]) / total_turns, 1) if total_turns else 0
-    out["unknown_turns"] = out["unknown"]["turns"]
-    out["total_turns"] = total_turns
-    # Cache ratio per kind -- the actionable bit: a fresh sub-agent pays full
-    # price for context the main thread gets almost free.
-    for k in ("main", "sub_agent"):
-        b = out[k]["billable"]
-        out[k]["cache_ratio"] = round(out[k]["cache_read"] / b, 1) if b else 0
-    cur.execute(f"""
-        select count(distinct tc.agent_id) {REAL_TURNS} and tc.agent_id is not null {_user_clause(user)}
-    """, {"user": user})
-    out["distinct_agents"] = cur.fetchone()[0]
-    return out
-
-
 def session_detail(cur, session_id):
     cur.execute("""
         select s.session_id, s.account_user, s.started_at, s.updated_at, s.turn_count

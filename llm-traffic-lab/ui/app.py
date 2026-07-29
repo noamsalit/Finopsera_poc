@@ -89,7 +89,6 @@ def dashboard():
             users=queries.users(cur),
             sessions=queries.sessions_list(cur, user, limit=100),
             activity=queries.activity_breakdown(cur, user),
-            agents=queries.agent_split(cur, user),
         )
     return render_template("dashboard.html", selected_user=user, **data)
 
