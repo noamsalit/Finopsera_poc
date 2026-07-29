@@ -129,7 +129,12 @@ def _is_client_normalization_of(stored_msg, incoming_msg) -> bool:
 # reword it, this degrades to today's behaviour -- divergence -- rather than
 # to anything worse. Add new markers here as they are observed.
 SIDE_CHANNEL_MARKERS = (
+    # Status-line summary ("what is it doing right now").
     "Describe your most recent action in 3-5 words",
+    # Next-message autocomplete. Same shape as the summary call: a single-block
+    # user message appended to the real conversation, second-to-last in the log,
+    # followed by the model's guess. Neither belongs in the transcript.
+    "[SUGGESTION MODE:",
 )
 
 

@@ -69,6 +69,40 @@ def _cost_sql(prefix="tc."):
     return "sum(case " + " ".join(cases) + " else 0 end)"
 
 
+
+import re as _re
+
+# Blocks Claude Code injects into USER turns. They are not what the person
+# typed -- they are context the client glued on -- so a tagger judging "what
+# was this session about" should not see them. Filtering by role misses these
+# entirely: they are text blocks inside role='user' messages.
+#
+# Each is a well-formed tag pair, so a non-greedy regex removes them cleanly
+# without touching the surrounding real text. Anything the user actually typed
+# in the same block survives.
+_INJECTED_PATTERNS = [
+    _re.compile(r"<system-reminder>.*?</system-reminder>", _re.S),
+    _re.compile(r"<local-command-caveat>.*?</local-command-caveat>", _re.S),
+    _re.compile(r"<local-command-stdout>.*?</local-command-stdout>", _re.S),
+    _re.compile(r"<command-name>.*?</command-name>", _re.S),
+    _re.compile(r"<command-message>.*?</command-message>", _re.S),
+    _re.compile(r"<command-args>.*?</command-args>", _re.S),
+]
+
+
+def strip_injected(text):
+    """Remove client-injected wrappers from a user text block.
+
+    Returns "" when the block was ENTIRELY injected content -- the caller drops
+    those rather than rendering an empty bubble, which would otherwise look like
+    the user sent a blank message."""
+    if not text:
+        return ""
+    for pat in _INJECTED_PATTERNS:
+        text = pat.sub("", text)
+    return text.strip()
+
+
 BUCKETS = ["research", "development", "debugging", "planning_design",
            "operations", "administration", "unclassified"]
 
@@ -254,10 +288,21 @@ def session_detail(cur, session_id):
     msgs = []
     for pos, role, content in cur.fetchall():
         blocks = content.get("content") if isinstance(content, dict) else None
-        text = ""
+        parts = []
         if isinstance(blocks, list):
-            text = "\n".join(b.get("text", "") for b in blocks
-                             if isinstance(b, dict) and b.get("type") == "text")
+            for b in blocks:
+                if not (isinstance(b, dict) and b.get("type") == "text"):
+                    continue
+                t = b.get("text", "")
+                if role == "user":
+                    t = strip_injected(t)
+                if t:
+                    parts.append(t)
+        text = "\n".join(parts)
+        # A turn that was nothing but injected context is not a message the
+        # tagger should read -- skip it rather than render an empty bubble.
+        if not text.strip():
+            continue
         msgs.append({"position": pos, "role": role, "text": text[:2000]})
     # Reported so the omission is visible rather than silent -- a tagger
     # should know the transcript is a subset, not the whole session.
