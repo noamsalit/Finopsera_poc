@@ -2,6 +2,38 @@
 {% set active = 'tag' %}
 {% block title %}Tag {{ d.session_id[:8] }} · Finops{% endblock %}
 {% block body %}
+<div style="margin-bottom:1rem">
+  <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em">Session</div>
+  <div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap">
+    <!-- Full id, monospace, selectable: this is the value you paste into a
+         psql query or quote in a bug report, so a truncated form is useless. -->
+    <code id="sid" style="font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+        background:var(--surface-1);border:1px solid var(--border);
+        border-radius:6px;padding:.25rem .5rem;user-select:all">{{ d.session_id }}</code>
+    <button type="button" id="copysid" style="font-size:12px;padding:.25rem .55rem">copy</button>
+    <span class="muted" style="font-size:12.5px">{{ d.user_name }}</span>
+  </div>
+</div>
+<script>
+  document.getElementById('copysid').onclick = async () => {
+    const btn = document.getElementById('copysid');
+    try {
+      await navigator.clipboard.writeText(document.getElementById('sid').textContent);
+      btn.textContent = 'copied';
+    } catch (e) {
+      // clipboard API needs a secure context; over an SSH tunnel this is plain
+      // http://localhost, where Chrome allows it but other browsers may not.
+      // Select the text instead so ctrl-C still works.
+      const r = document.createRange();
+      r.selectNodeContents(document.getElementById('sid'));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(r);
+      btn.textContent = 'select+copy';
+    }
+    setTimeout(() => { btn.textContent = 'copy'; }, 1500);
+  };
+</script>
+
 <div class="tiles">
   <div class="tile"><div class="v">{{ d.turns }}</div><div class="l">Turns</div></div>
   <div class="tile"><div class="v">{{ d.billable|n }}</div><div class="l">Billable</div></div>
