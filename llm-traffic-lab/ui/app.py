@@ -29,6 +29,9 @@ import queries
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("UI_SECRET_KEY", secrets.token_hex(32))
+# Templates grey out correlations below this and name the number in the caption,
+# so it comes from queries.py rather than being duplicated as a literal.
+app.jinja_env.globals["correlation_min"] = queries.CORRELATION_MIN
 
 UI_PASSWORD = os.environ["UI_PASSWORD"]
 ADMIN_DSN = os.environ["UI_ADMIN_DSN"]

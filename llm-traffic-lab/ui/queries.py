@@ -181,25 +181,88 @@ def users(cur):
             for u, s, b in cur.fetchall()]
 
 
+
+# Below this, a correlation is shown as a weak guess rather than an answer.
+# Calibrated against live output: on a session with no clean ticket match the
+# top score sat at 0.20 with the rest at 0.02-0.05, so a bare "top ticket"
+# reads as a confident attribution when it is really just the least-bad of 16.
+CORRELATION_MIN = 0.30
+
+
+def session_tickets(task_ids):
+    """Collapse the raw task_ids append-log into a per-session view.
+
+    write_passthrough_task_ids appends every worker result to a jsonb array on
+    each turn, so a 15-turn session against a 16-ticket shortlist stores 240
+    correlator entries -- one per (turn, ticket) pair, the same ticket over and
+    over. Reading the array as-is would show 240 "tickets". Aggregate by
+    ticket_id, keeping the strongest evidence the session ever produced.
+    """
+    task_ids = task_ids or {}
+
+    mentioned = {}
+    for e in task_ids.get("ticket_id_regex") or []:
+        tid = e.get("ticket_id")
+        if tid:
+            mentioned[tid] = mentioned.get(tid, 0) + (e.get("count") or 1)
+
+    scored = {}
+    for e in task_ids.get("ticket_correlator_llm") or []:
+        tid, conf = e.get("ticket_id"), e.get("confidence")
+        if tid is None or conf is None:
+            continue
+        conf = float(conf)
+        entry = scored.get(tid)
+        if entry is None:
+            entry = scored[tid] = {"ticket_id": tid, "confidence": conf,
+                                   "scored_turns": 0, "strong_turns": 0}
+        # max, not mean: a ticket discussed in 1 of 30 turns is still worked on,
+        # and averaging over turns that never touched it buries the signal.
+        # Mutate in place -- rebinding the dict on a new max would reset the
+        # counters below, which is exactly the bug this replaced.
+        entry["confidence"] = max(entry["confidence"], conf)
+        entry["scored_turns"] += 1
+        if conf >= CORRELATION_MIN:
+            entry["strong_turns"] += 1
+
+    correlated = sorted(scored.values(), key=lambda x: x["confidence"], reverse=True)
+    for c in correlated:
+        c["weak"] = c["confidence"] < CORRELATION_MIN
+
+    top = None
+    if mentioned:
+        # An explicitly typed ticket ID beats any inferred score.
+        tid = max(mentioned, key=mentioned.get)
+        top = {"ticket_id": tid, "source": "mentioned", "confidence": None, "weak": False}
+    elif correlated:
+        best = correlated[0]
+        top = {"ticket_id": best["ticket_id"], "source": "correlated",
+               "confidence": best["confidence"], "weak": best["weak"]}
+    return {"mentioned": [{"ticket_id": k, "count": v} for k, v in
+                          sorted(mentioned.items(), key=lambda kv: -kv[1])],
+            "correlated": correlated, "top": top}
+
+
 def sessions_list(cur, user=None, limit=200):
     """Dashboard list: cost only. The token columns moved to the session page --
     on a list, `input+output` next to `cache read` invited reading the first as
     "the bill", when it is ~15% of it."""
     cur.execute(f"""
         select s.session_id, s.account_user, s.started_at, s.turn_count,
-               coalesce({_cost_sql()}, 0) as cost_usd
+               coalesce({_cost_sql()}, 0) as cost_usd, s.task_ids
         from sessions s
         left join token_counters tc on tc.session_id = s.session_id
         left join raw_data r on r.id = tc.raw_id
                             and split_part(r.path, '?', 1) = '/v1/messages'
         where (%(user)s::text is null or s.account_user = %(user)s::text)
-        group by 1,2,3,4 order by s.started_at desc nulls last limit {int(limit)}
+        group by 1,2,3,4,6 order by s.started_at desc nulls last limit {int(limit)}
     """, {"user": user})
-    rows = [dict(zip(["session_id", "user", "started", "turns", "cost_usd"], r))
+    rows = [dict(zip(["session_id", "user", "started", "turns", "cost_usd", "task_ids"], r))
             for r in cur.fetchall()]
     for row in rows:
         row["user_name"] = display_user(row["user"])
         row["cost_usd"] = float(row["cost_usd"] or 0)
+        row["top_ticket"] = session_tickets(row.pop("task_ids"))["top"]
     return rows
 
 
@@ -254,12 +317,14 @@ def activity_breakdown(cur, user=None):
 
 def session_detail(cur, session_id):
     cur.execute("""
-        select s.session_id, s.account_user, s.started_at, s.updated_at, s.turn_count
+        select s.session_id, s.account_user, s.started_at, s.updated_at, s.turn_count,
+               s.task_ids
         from sessions s where s.session_id = %s
     """, (session_id,))
     row = cur.fetchone()
     if not row:
         return None
+    tickets = session_tickets(row[5])
     cur.execute(f"""
         select coalesce(sum(tc.input_tokens + tc.output_tokens), 0),
                coalesce(sum(tc.cache_read_tokens), 0), count(*)
@@ -338,6 +403,7 @@ def session_detail(cur, session_id):
         "missing_turns": missing_turns,
         "activity": session_activity(cur, session_id),
         "tokens": session_token_breakdown(cur, session_id),
+        "tickets": tickets,
     }
 
 

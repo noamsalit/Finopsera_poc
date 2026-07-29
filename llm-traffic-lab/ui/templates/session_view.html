@@ -83,6 +83,60 @@
 </div>
 
 <div class="card">
+  <h2>Task attribution</h2>
+  <div class="sub">Which Jira ticket this session's work belongs to. Two
+    independent signals: a ticket ID typed literally in the conversation, and an
+    LLM scoring the conversation against the shortlist of tickets assigned to
+    this user in Jira.</div>
+
+  {% if d.tickets.mentioned %}
+  <div style="margin-bottom:1rem">
+    <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.4rem">Mentioned explicitly</div>
+    {% for m in d.tickets.mentioned %}
+      <span class="badge" style="margin-right:.4rem">{{ m.ticket_id }} ×{{ m.count }}</span>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  {% if d.tickets.correlated %}
+  <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.4rem">Correlated by LLM</div>
+  <div class="scroll"><table>
+    <thead><tr><th>Ticket</th><th class="num">Confidence</th>
+      <th style="width:34%"></th><th class="num">Strong turns</th></tr></thead>
+    <tbody>
+    {% for c in d.tickets.correlated %}
+      <tr>
+        <td {% if c.weak %}class="muted"{% endif %}>{{ c.ticket_id }}</td>
+        <td class="num">{{ '%.2f'|format(c.confidence) }}</td>
+        <td>
+          <div style="background:var(--surface-0);border:1px solid var(--border);
+                      border-radius:4px;height:11px;overflow:hidden">
+            <div style="width:{{ (c.confidence * 100)|round|int }}%;height:100%;
+                        border-radius:4px;
+                        background:{% if c.weak %}var(--text-muted){% else %}var(--series-1){% endif %}"></div>
+          </div>
+        </td>
+        <td class="num muted">{{ c.strong_turns }} / {{ c.scored_turns }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table></div>
+  <div class="muted" style="font-size:11.5px;margin-top:.6rem">
+    Scores are the highest the ticket reached on any single turn, not an average
+    — a ticket touched in 1 of 30 turns is still worked on, and averaging buries
+    it. Anything below {{ correlation_min }} is greyed out: it is the least-bad
+    of the shortlist rather than a match. &quot;Strong turns&quot; counts how many
+    of the turns it was scored on cleared that threshold — every ticket in the
+    shortlist is scored on every turn, so the denominator is not evidence.
+  </div>
+  {% elif not d.tickets.mentioned %}
+  <p class="muted">No task attribution for this session. The correlator only
+    runs on turns ingested after it was connected (2026-07-29); older sessions
+    need the backfill (FHP-45).</p>
+  {% endif %}
+</div>
+
+<div class="card">
   <h2>Automated classification</h2>
   <div class="sub">What each worker concluded for this session, as a share of
     the turns that worker classified. Percentages are per worker — the two
