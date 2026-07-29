@@ -292,7 +292,39 @@ def session_detail(cur, session_id):
         "messages": msgs, "tags": tags,
         "hidden_msgs": hidden_msgs, "hidden_agents": hidden_agents,
         "missing_turns": missing_turns,
+        "activity": session_activity(cur, session_id),
     }
+
+
+def session_activity(cur, session_id):
+    """What the automated classifiers said about THIS session, per worker.
+
+    Shown on the session page so a tagger can see what the machine thought --
+    but note this is an anchoring risk: a tagger who reads the model's answer
+    before forming their own is no longer an independent rater, and inter-rater
+    agreement against the model stops meaning anything. The template therefore
+    keeps it collapsed by default and below the tagging form.
+    """
+    cur.execute("""
+        select wf.worker_name, wf.result->0->>'bucket' as bucket, count(*)
+        from worker_findings wf
+        join raw_data r on r.id = wf.raw_id
+        where r.session_id = %s and wf.target = 'classification'
+        group by 1, 2
+    """, (session_id,))
+    by_worker = {}
+    for worker, bucket, n in cur.fetchall():
+        by_worker.setdefault(worker, {})[bucket or "unknown"] = n
+    out = []
+    for worker, counts in sorted(by_worker.items()):
+        total = sum(counts.values())
+        out.append({
+            "worker": worker,
+            "turns": total,
+            "buckets": [{"name": b, "n": n, "pct": round(100.0 * n / total, 1)}
+                        for b, n in sorted(counts.items(), key=lambda x: -x[1])],
+        })
+    return out
 
 
 def save_tag(cur, session_id, tagged_by, bucket, task_id, notes):
@@ -315,5 +347,8 @@ def untagged_sessions(cur, limit=200):
         order by is_tagged asc, s.started_at desc nulls last
         limit %s
     """, (limit,))
-    return [dict(zip(["session_id", "user", "started", "turns", "is_tagged"], r))
+    rows = [dict(zip(["session_id", "user", "started", "turns", "is_tagged"], r))
             for r in cur.fetchall()]
+    for row in rows:
+        row["user_name"] = display_user(row["user"])
+    return rows

@@ -71,6 +71,39 @@
 </div>
 
 <div class="card">
+  <h2>What the classifiers said</h2>
+  <div class="sub">Collapsed on purpose. If you read the machine's answer before
+    forming your own, your tag stops being an independent judgement — and
+    agreement between you and the model no longer measures anything. Tag first,
+    then open this if you want to compare.</div>
+  {% if d.activity %}
+  <details>
+    <summary style="cursor:pointer;font-size:13px;color:var(--series-1)">Show automated classification</summary>
+    <div style="margin-top:.8rem">
+    {% for w in d.activity %}
+      <div style="margin-bottom:.9rem">
+        <div style="font-size:13px;font-weight:600">{{ w.worker }}
+          <span class="muted" style="font-weight:400">· {{ w.turns }} turn{{ 's' if w.turns != 1 }}</span>
+        </div>
+        {% for b in w.buckets %}
+        <div style="display:flex;align-items:center;gap:.6rem;margin-top:.25rem">
+          <div style="width:120px;font-size:12.5px;color:var(--text-secondary)">{{ b.name.replace('_',' ') }}</div>
+          <div style="flex:1;background:var(--surface-0);border-radius:4px;height:11px">
+            <div style="width:{{ b.pct }}%;height:100%;background:var(--series-1);border-radius:4px"></div>
+          </div>
+          <div class="num muted" style="width:52px;font-size:12px">{{ b.pct }}%</div>
+        </div>
+        {% endfor %}
+      </div>
+    {% endfor %}
+    </div>
+  </details>
+  {% else %}
+  <p class="muted" style="font-size:13px">No automated classification for this session.</p>
+  {% endif %}
+</div>
+
+<div class="card">
   <h2>Conversation
     <span class="badge">{{ d.messages|length }} message{{ 's' if d.messages|length != 1 }}</span>
   </h2>
