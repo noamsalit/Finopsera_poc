@@ -16,6 +16,59 @@ REAL_TURNS = """
     where split_part(r.path, '?', 1) = '/v1/messages'
 """
 
+
+# Hardcoded USD pricing per million tokens, Claude models only (the only
+# provider this lab captures). POC: a literal table, not a pricing service.
+#
+# Cache multipliers are properties of the API, not per-model:
+#   cache READ    = 0.10x the model's input rate
+#   cache WRITE   = 1.25x the model's input rate (5-minute TTL, what Claude
+#                   Code uses; the 1-hour TTL would be 2.00x)
+#
+# Sonnet 5 is on introductory pricing ($2/$10) through 2026-08-31; the $3/$15
+# list rate is what it reverts to. We bill the intro rate because that is what
+# is actually being charged today.
+PRICING = {
+    "claude-sonnet-5":           {"in": 2.00, "out": 10.00},   # intro thru 2026-08-31
+    "claude-opus-5":             {"in": 5.00, "out": 25.00},
+    "claude-opus-4-8":           {"in": 5.00, "out": 25.00},
+    "claude-haiku-4-5-20251001": {"in": 1.00, "out":  5.00},
+}
+CACHE_READ_MULTIPLIER = 0.10
+CACHE_WRITE_MULTIPLIER = 1.25
+
+# Real people behind the org UUIDs. Single-user lab -> a literal map is the
+# honest implementation; a users table would be pretending at generality.
+USER_NAMES = {
+    "b400991c-7da4-4e9e-aa4f-ba3f8468c21d": "Noam",
+    "f440c1c8-daf1-4210-a7eb-64c905562f33": "Rafi",
+    "c0ac89fc-2c88-4df2-96c3-86d89e210444": "Dan",
+}
+
+
+def display_user(account_user):
+    if not account_user:
+        return "-"
+    return USER_NAMES.get(account_user, account_user[:8] + "...")
+
+
+def _cost_sql(prefix="tc."):
+    """SQL expression computing USD cost. Built from PRICING so the table above
+    stays the single source of truth -- no rates duplicated in a query."""
+    cases = []
+    for model, r in PRICING.items():
+        cases.append(
+            f"when {prefix}model = '{model}' then "
+            f"({prefix}input_tokens * {r['in']}"
+            f" + {prefix}output_tokens * {r['out']}"
+            f" + {prefix}cache_read_tokens * {r['in'] * CACHE_READ_MULTIPLIER}"
+            f" + {prefix}cache_creation_tokens * {r['in'] * CACHE_WRITE_MULTIPLIER}) / 1000000.0"
+        )
+    # Unknown model -> 0, not a guess. An unpriced model shows as $0 rather
+    # than silently inheriting some other model's rate.
+    return "sum(case " + " ".join(cases) + " else 0 end)"
+
+
 BUCKETS = ["research", "development", "debugging", "planning_design",
            "operations", "administration", "unclassified"]
 
@@ -27,16 +80,18 @@ def _user_clause(user):
 def totals(cur, user=None):
     cur.execute(f"""
         select coalesce(sum(tc.input_tokens + tc.output_tokens), 0) as billable,
+               coalesce({_cost_sql()}, 0) as cost_usd,
                coalesce(sum(tc.cache_read_tokens), 0) as cache_read,
                coalesce(sum(tc.cache_creation_tokens), 0) as cache_creation,
                count(*) as turns,
                count(distinct tc.session_id) as sessions
         {REAL_TURNS} {_user_clause(user)}
     """, {"user": user})
-    b, cr, cc, turns, sessions = cur.fetchone()
+    b, cost, cr, cc, turns, sessions = cur.fetchone()
     total = b + cr + cc
     return {
-        "billable": b, "cache_read": cr, "cache_creation": cc,
+        "billable": b, "cost_usd": float(cost or 0),
+        "cache_read": cr, "cache_creation": cc,
         "total": total, "turns": turns, "sessions": sessions,
         # The headline insight: cache-read dwarfs billable ~188:1.
         "cache_ratio": round(cr / b, 1) if b else 0,
@@ -86,7 +141,8 @@ def users(cur):
           and (r.id is null or split_part(r.path, '?', 1) = '/v1/messages')
         group by 1 order by 3 desc
     """)
-    return [{"id": u, "sessions": s, "billable": b} for u, s, b in cur.fetchall()]
+    return [{"id": u, "name": display_user(u), "sessions": s, "billable": b}
+            for u, s, b in cur.fetchall()]
 
 
 def sessions_list(cur, user=None, limit=200):
@@ -107,8 +163,11 @@ def sessions_list(cur, user=None, limit=200):
         where (%(user)s::text is null or s.account_user = %(user)s::text)
         group by 1,2,3,4 order by s.started_at desc nulls last limit {int(limit)}
     """, {"user": user})
-    return [dict(zip(["session_id", "user", "started", "turns", "billable",
+    rows = [dict(zip(["session_id", "user", "started", "turns", "billable",
                       "cache_read", "tagged"], r)) for r in cur.fetchall()]
+    for row in rows:
+        row["user_name"] = display_user(row["user"])
+    return rows
 
 
 def _one_worker_breakdown(cur, worker_name, total):
@@ -144,11 +203,18 @@ def activity_breakdown(cur, user=None):
     fp = _one_worker_breakdown(cur, "tool_use_fingerprint", total)
     llm = _one_worker_breakdown(cur, "activity_classifier_llm", total)
     order = sorted(BUCKETS, key=lambda b: -(fp["counts"][b] + llm["counts"][b]))
+    # Percentage OF WHAT WAS CLASSIFIED by that method -- each column sums to
+    # 100% on its own denominator. The two methods classify very different
+    # numbers of turns, so a shared denominator would make the sparser method
+    # look like it found almost nothing rather than showing its distribution.
+    def pct_of(d, b):
+        return round(100.0 * d["counts"][b] / d["classified"], 1) if d["classified"] else 0.0
     return {
         "total": total,
-        "rows": [{"name": b, "fp": fp["counts"][b], "llm": llm["counts"][b]} for b in order],
+        "rows": [{"name": b,
+                  "fp_pct": pct_of(fp, b), "llm_pct": pct_of(llm, b),
+                  "fp": fp["counts"][b], "llm": llm["counts"][b]} for b in order],
         "fp": fp, "llm": llm,
-        # kept for the badge/back-compat
         "classified": fp["classified"], "pct": fp["pct"],
     }
 
@@ -220,7 +286,12 @@ def session_detail(cur, session_id):
     # only one conversation ever occupied the log.
     cur.execute("""
         select position, role, content from session_messages
-        where session_id = %s and agent_id is null order by position limit 40
+        where session_id = %s and agent_id is null
+          -- role='system' rows are injected metadata (system-reminders, tool
+          -- output notices), not what the user or assistant actually said.
+          -- Taggers are judging the conversation, so they are noise here.
+          and role <> 'system'
+        order by position limit 40
     """, (session_id,))
     msgs = []
     for pos, role, content in cur.fetchall():
@@ -244,7 +315,8 @@ def session_detail(cur, session_id):
     tags = [dict(zip(["tagged_by", "bucket", "task_id", "notes", "updated"], r))
             for r in cur.fetchall()]
     return {
-        "session_id": row[0], "user": row[1], "started": row[2],
+        "session_id": row[0], "user": row[1], "user_name": display_user(row[1]),
+        "started": row[2],
         "updated": row[3], "turn_count": row[4],
         "billable": billable, "cache_read": cache_read, "turns": turns,
         "messages": msgs, "tags": tags,
