@@ -41,8 +41,8 @@ CACHE_WRITE_MULTIPLIER = 1.25
 # honest implementation; a users table would be pretending at generality.
 USER_NAMES = {
     "b400991c-7da4-4e9e-aa4f-ba3f8468c21d": "Noam",
-    "f440c1c8-daf1-4210-a7eb-64c905562f33": "Rafi",
-    "c0ac89fc-2c88-4df2-96c3-86d89e210444": "Dan",
+    "f440c1c8-daf1-4210-a7eb-64c905562f33": "Dan",
+    "c0ac89fc-2c88-4df2-96c3-86d89e210444": "Rafi",
 }
 
 
