@@ -7,11 +7,12 @@
   <div class="sub">Claude writes SQL and runs it as <code>finops_readonly</code> —
     it cannot modify anything. The generated SQL is shown so answers are auditable.</div>
   <div style="display:flex;gap:.6rem">
-    <input id="q" style="flex:1" placeholder="e.g. which session used the most billable tokens?">
+    <input id="q" style="flex:1" placeholder="e.g. how many sessions in the last 24 hours were development work?">
     <button class="primary" id="go">Ask</button>
   </div>
   <div class="muted" style="font-size:12.5px;margin-top:.5rem">
-    Takes ~10–30s — each question spawns a Claude CLI process.
+    Takes ~30–60s. Two Claude calls per question: one to write the query,
+    one to read the results back and answer in plain English.
   </div>
 </div>
 <div id="out"></div>
@@ -29,14 +30,20 @@ async function ask(){
       body:JSON.stringify({question})});
     const d=await r.json();
     let h='<h2>'+esc(question)+'</h2>';
-    if(d.sql) h+='<details style="margin-bottom:.8rem"><summary class="muted" style="cursor:pointer;font-size:12.5px">SQL</summary>'+
-      '<pre style="overflow-x:auto;background:var(--surface-0);padding:.7rem;border-radius:7px;font-size:12.5px">'+esc(d.sql)+'</pre></details>';
-    if(d.error){ h+='<div style="color:#e34948">'+esc(d.error)+'</div>'; }
-    else if(d.result){
-      h+='<div class="scroll"><table><thead><tr>'+d.result.cols.map(c=>'<th>'+esc(c)+'</th>').join('')+
-         '</tr></thead><tbody>'+d.result.rows.map(row=>'<tr>'+row.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+
-         '</tbody></table></div>';
-      if(!d.result.rows.length) h+='<p class="muted">No rows.</p>';
+    // The answer is the product. SQL and rows are evidence you can audit,
+    // so they stay available but collapsed rather than being the response.
+    if(d.answer) h+='<div style="font-size:15px;line-height:1.55;margin-bottom:.9rem">'+esc(d.answer)+'</div>';
+    if(d.error) h+='<div style="color:#e34948;margin-bottom:.8rem">'+esc(d.error)+'</div>';
+    if(d.sql||d.result){
+      h+='<details><summary class="muted" style="cursor:pointer;font-size:12.5px">Show the query and rows behind this</summary><div style="margin-top:.7rem">';
+      if(d.sql) h+='<pre style="overflow-x:auto;background:var(--surface-0);padding:.7rem;border-radius:7px;font-size:12.5px">'+esc(d.sql)+'</pre>';
+      if(d.result){
+        h+='<div class="scroll"><table><thead><tr>'+d.result.cols.map(c=>'<th>'+esc(c)+'</th>').join('')+
+           '</tr></thead><tbody>'+d.result.rows.map(row=>'<tr>'+row.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+
+           '</tbody></table></div>';
+        if(!d.result.rows.length) h+='<p class="muted">No rows returned.</p>';
+      }
+      h+='</div></details>';
     }
     card.innerHTML=h;
   }catch(e){ card.innerHTML='<h2>'+esc(question)+'</h2><div style="color:#e34948">'+esc(String(e))+'</div>'; }

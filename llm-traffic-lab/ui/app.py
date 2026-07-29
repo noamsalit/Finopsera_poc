@@ -101,6 +101,22 @@ def tag_list():
     return render_template("tag_list.html", sessions=rows)
 
 
+@app.route("/session/<session_id>")
+@login_required
+def session_view(session_id):
+    """Dashboard's read-only session view: shows what the classifiers concluded,
+    and deliberately offers NO tagging form. Tagging happens only on /tag/<id>,
+    which in turn hides the classification -- so a tagger never sees the
+    machine's answer before forming their own. Splitting the two views is what
+    makes that separation hold; a single page with both could only ever hide
+    one behind a toggle a tagger might open."""
+    with admin_conn().cursor() as cur:
+        detail = queries.session_detail(cur, session_id)
+    if detail is None:
+        return "No such session", 404
+    return render_template("session_view.html", d=detail)
+
+
 @app.route("/tag/<session_id>", methods=["GET", "POST"])
 @login_required
 def tag_detail(session_id):
@@ -148,6 +164,23 @@ CRITICAL FACTS -- ignoring these produces wrong answers:
 * cache_read_tokens dwarfs everything (~1.02B vs 5.4M billable). "Billable" =
   input_tokens + output_tokens. Say which you mean.
 * output_tokens INCLUDES thinking_tokens. Never add them together.
+* sessions.classification is ALWAYS NULL and sessions.task_ids is almost always
+  empty. NEVER answer a classification or task question from the sessions table
+  -- it silently returns 0 rows and looks like a real answer. Classification
+  lives ONLY in worker_findings:
+    select wf.result->0->>'bucket' as bucket, count(distinct wf.raw_id)
+    from worker_findings wf
+    join raw_data r on r.id = wf.raw_id
+    where wf.worker_name = 'tool_use_fingerprint'   -- or 'activity_classifier_llm'
+    group by 1
+  worker_findings is per TURN, not per session. For a per-session count, count
+  distinct r.session_id. A session has no single bucket -- its turns can span
+  several -- so "sessions classified as X" means sessions with at least one turn
+  in X unless the user says otherwise.
+* Human ground-truth labels live in session_tags (activity_bucket, task_id).
+  There are very few so far. If a question is about what something REALLY was
+  rather than what a model guessed, that is the table -- and say how few rows
+  it is based on.
 * agent_id identifies Claude Code SUB-AGENTS (web search, task agents, status
   monitors) that share one session_id. NULL means the MAIN THREAD -- a real
   value, not missing. Sub-agents are ~43% of billable tokens and run
@@ -187,8 +220,8 @@ def run_readonly_sql(sql):
         return None, f"Query failed: {exc}"
 
 
-def ask_claude(question):
-    prompt = f"{SCHEMA_SKILL}\n\nQuestion: {question}\n\nSQL:"
+def _claude(prompt):
+    """One CLI round trip. Returns the model's text, or None."""
     env = {k: v for k, v in os.environ.items()
            if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")}
     # Prompt on STDIN, not argv -- argv raises `[Errno 7] Argument list too
@@ -199,15 +232,57 @@ def ask_claude(question):
         input=prompt, env=env, capture_output=True, text=True, timeout=120,
     )
     try:
-        sql = json.loads(out.stdout)["result"].strip()
+        return json.loads(out.stdout)["result"].strip(), None
     except Exception:
         return None, f"CLI returned no usable result: {out.stderr[:400] or out.stdout[:400]}"
-    if sql.startswith("```"):
-        sql = sql.split("\n", 1)[1] if "\n" in sql else sql
-        sql = sql.rsplit("```", 1)[0]
-        if sql.lstrip().startswith("sql"):
-            sql = sql.lstrip()[3:]
-    return sql.strip(), None
+
+
+def _strip_fences(text):
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else text
+        text = text.rsplit("```", 1)[0]
+        if text.lstrip().startswith("sql"):
+            text = text.lstrip()[3:]
+    return text.strip()
+
+
+def answer_question(question):
+    """Two round trips: question -> SQL, then SQL + rows -> prose.
+
+    The second call is the point. A result grid answers "what rows match" but
+    not "how many sessions were development work yesterday" -- the user still
+    has to read the grid and do the interpreting. Feeding the rows back lets
+    the model state the answer, and lets it say when the rows do not actually
+    support one. Costs ~2x latency, which is why the UI warns about it.
+    """
+    sql, err = _claude(f"{SCHEMA_SKILL}\n\nQuestion: {question}\n\nSQL:")
+    if err:
+        return {"error": err}
+    sql = _strip_fences(sql)
+
+    result, err = run_readonly_sql(sql)
+    if err:
+        return {"sql": sql, "error": err}
+
+    rows_text = json.dumps(result["rows"][:100])
+    answer, err = _claude(
+        "You asked a database a question on the user's behalf and got results "
+        "back. Answer the user's question in plain English, in 1-3 sentences.\n\n"
+        f"Question: {question}\n"
+        f"SQL run: {sql}\n"
+        f"Columns: {json.dumps(result['cols'])}\n"
+        f"Rows (up to 100): {rows_text}\n\n"
+        "Rules:\n"
+        "* Quote the actual numbers from the rows. Do not invent any.\n"
+        "* If the rows are empty or do not answer the question, say so plainly "
+        "rather than guessing or padding.\n"
+        "* Mention a caveat ONLY when it changes how the number should be read "
+        "(e.g. classification covers a small share of turns).\n"
+        "* No preamble, no markdown headers, no restating the question."
+    )
+    if err:
+        return {"sql": sql, "result": result, "error": err}
+    return {"sql": sql, "result": result, "answer": answer}
 
 
 @app.route("/chat")
@@ -222,13 +297,7 @@ def chat_ask():
     question = (request.json or {}).get("question", "").strip()
     if not question:
         return jsonify({"error": "empty question"})
-    sql, err = ask_claude(question)
-    if err:
-        return jsonify({"error": err})
-    result, err = run_readonly_sql(sql)
-    if err:
-        return jsonify({"sql": sql, "error": err})
-    return jsonify({"sql": sql, "result": result})
+    return jsonify(answer_question(question))
 
 
 @app.template_filter("n")

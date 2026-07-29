@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% set active = 'dash' %}
+{% block title %}Session {{ d.session_id[:8] }} · Finops{% endblock %}
+{% block body %}
+<div style="margin-bottom:1rem">
+  <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em">Session</div>
+  <div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap">
+    <!-- Full id, monospace, selectable: this is the value you paste into a
+         psql query or quote in a bug report, so a truncated form is useless. -->
+    <code id="sid" style="font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+        background:var(--surface-1);border:1px solid var(--border);
+        border-radius:6px;padding:.25rem .5rem;user-select:all">{{ d.session_id }}</code>
+    <button type="button" id="copysid" style="font-size:12px;padding:.25rem .55rem">copy</button>
+    <span class="muted" style="font-size:12.5px">{{ d.user_name }}</span>
+  </div>
+</div>
+<script>
+  document.getElementById('copysid').onclick = async () => {
+    const btn = document.getElementById('copysid');
+    try {
+      await navigator.clipboard.writeText(document.getElementById('sid').textContent);
+      btn.textContent = 'copied';
+    } catch (e) {
+      // clipboard API needs a secure context; over an SSH tunnel this is plain
+      // http://localhost, where Chrome allows it but other browsers may not.
+      // Select the text instead so ctrl-C still works.
+      const r = document.createRange();
+      r.selectNodeContents(document.getElementById('sid'));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(r);
+      btn.textContent = 'select+copy';
+    }
+    setTimeout(() => { btn.textContent = 'copy'; }, 1500);
+  };
+</script>
+
+<div class="tiles">
+  <div class="tile"><div class="v">{{ d.turns }}</div><div class="l">Turns</div></div>
+  <div class="tile"><div class="v">{{ d.billable|n }}</div><div class="l">Billable</div></div>
+  <div class="tile"><div class="v">{{ d.cache_read|n }}</div><div class="l">Cache read</div></div>
+  <div class="tile"><div class="v" style="font-size:15px">{{ d.started.strftime('%Y-%m-%d %H:%M') if d.started else '—' }}</div><div class="l">Started</div></div>
+</div>
+
+<div class="card">
+  <h2>Automated classification</h2>
+  <div class="sub">What each worker concluded for this session, as a share of
+    the turns that worker classified. Percentages are per worker — the two
+    cover very different numbers of turns.</div>
+  {% if d.activity %}
+    {% for w in d.activity %}
+    <div style="margin-bottom:1rem">
+      <div style="font-size:13px;font-weight:600">{{ w.worker }}
+        <span class="muted" style="font-weight:400">· {{ w.turns }} turn{{ 's' if w.turns != 1 }}</span>
+      </div>
+      {% for b in w.buckets %}
+      <div style="display:flex;align-items:center;gap:.6rem;margin-top:.28rem">
+        <div style="width:130px;font-size:12.5px;color:var(--text-secondary)">{{ b.name.replace('_',' ') }}</div>
+        <div style="flex:1;background:var(--surface-0);border-radius:4px;height:12px">
+          <div style="width:{{ b.pct }}%;height:100%;background:var(--series-1);border-radius:4px"></div>
+        </div>
+        <div class="num muted" style="width:52px;font-size:12px">{{ b.pct }}%</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+  {% else %}
+  <p class="muted" style="font-size:13px">No automated classification for this session.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Conversation
+    <span class="badge">{{ d.messages|length }} message{{ 's' if d.messages|length != 1 }}</span>
+  </h2>
+  <div class="sub">The full main-thread conversation between the user and the
+    assistant. System messages are excluded — they are injected metadata, not
+    part of what was said. Turn-level tagging is not built yet; the per-turn
+    control below is a placeholder.</div>
+  {% if d.missing_turns %}
+  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
+    ⚠ {{ d.missing_turns }} turn{{ 's' if d.missing_turns != 1 }} from this session
+    could not be reconstructed into the conversation log, so the transcript below
+    is incomplete. Their content was captured and their tokens are counted — they
+    just cannot be placed in order. If what you can read is not enough to judge
+    the session, skip it rather than guessing.
+  </div>
+  {% endif %}
+  {% if d.hidden_msgs %}
+  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
+    {{ d.hidden_msgs }} message{{ 's' if d.hidden_msgs != 1 }} from
+    {{ d.hidden_agents }} sub-agent{{ 's' if d.hidden_agents != 1 }} are not shown.
+    They run inside this session but are separate conversations, so mixing them
+    in would read as one jumbled transcript. Their tokens are still included in
+    the totals above.
+  </div>
+  {% endif %}
+  {% if not d.messages %}
+    <p class="muted">No stored messages for this session. It predates the dedup cutover
+      (2026-07-20) or hit the inline-fallback path, so its content lives in <code>raw_data</code> only.</p>
+  {% endif %}
+  {% for m in d.messages %}
+  <div style="border-top:1px solid var(--border);padding:.7rem 0">
+    <div style="display:flex;align-items:center;gap:.6rem;margin-bottom:.3rem">
+      <span class="badge">{{ m.role }}</span>
+      <span class="muted" style="font-size:12px">#{{ m.position }}</span>
+      
+    </div>
+    <div style="white-space:pre-wrap;font-size:13px;color:var(--text-secondary);max-height:200px;overflow:auto">{{ m.text or '(no text blocks)' }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}
