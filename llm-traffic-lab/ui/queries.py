@@ -249,7 +249,7 @@ def session_detail(cur, session_id):
           -- output notices), not what the user or assistant actually said.
           -- Taggers are judging the conversation, so they are noise here.
           and role <> 'system'
-        order by position limit 40
+        order by position
     """, (session_id,))
     msgs = []
     for pos, role, content in cur.fetchall():
@@ -266,6 +266,18 @@ def session_detail(cur, session_id):
         where session_id = %s and agent_id is not null
     """, (session_id,))
     hidden_msgs, hidden_agents = cur.fetchone()
+    # How many of this session's turns never made it into the reconstructable
+    # log at all (history divergence -- see FHP-42). Without this a tagger
+    # reading 2 messages from a 28-turn session has no way to tell whether the
+    # session really was that short or whether they are looking at a fragment.
+    cur.execute("""
+        select count(*) from raw_data r
+        where r.session_id = %s
+          and split_part(r.path, '?', 1) = '/v1/messages'
+          and not exists (select 1 from session_messages sm
+                          where sm.first_seen_raw_id = r.id)
+    """, (session_id,))
+    missing_turns = cur.fetchone()[0]
     cur.execute("""
         select tagged_by, activity_bucket, task_id, notes, updated_at
         from session_tags where session_id = %s order by updated_at desc
@@ -279,6 +291,7 @@ def session_detail(cur, session_id):
         "billable": billable, "cache_read": cache_read, "turns": turns,
         "messages": msgs, "tags": tags,
         "hidden_msgs": hidden_msgs, "hidden_agents": hidden_agents,
+        "missing_turns": missing_turns,
     }
 
 
