@@ -77,6 +77,10 @@ exactly as the README anticipates.
 
 ## Phases
 
+**Status: complete (2026-07-30).** All five phases landed across commits
+872451b, 3d6d88c, c7b2db4, 7c7690b, 40fabfb, afcb008. What follows is the plan
+as executed.
+
 - **P0 — Foundations.** One `static/app.css` with the token blocks (`:root` dark,
   `:root[data-theme=light]`, `prefers-color-scheme` fallback), `[data-metal]`
   rules, the hatch fill, and classes lifted from the prototypes' inline styles
@@ -100,3 +104,32 @@ exactly as the README anticipates.
 - `strip_injected()` on displayed turn text.
 - Port 8091 stays bound to `127.0.0.1`; auth unchanged.
 - Every token query joins `raw_data` and filters `/v1/messages` (`REAL_TURNS`).
+
+
+## Outcome
+
+All four pages plus login are ported and deployed. 20 tests pass; the suite now
+copies the code under test into the container, which it previously did not.
+
+Bugs found by the port itself, each of which produced plausible output rather
+than an error:
+
+| Bug | Symptom | Why it mattered |
+|---|---|---|
+| `max(bucket)` on session activity | Every row read "unclassified 1.00" | Alphabetical max, and "unclassified" sorts last |
+| `tests/run.sh` copied only tests | Mutation check returned green | Suite ran against the image, not the edit |
+| Abbreviated counts (`3.03k`) | Looked like estimates | The design rests on measured figures looking measured |
+| Chat invented pricing | $210.96 vs the dashboard's $140.86 | Two pages disagreeing makes both untrustworthy |
+| Font filenames keyed on family+subset | Plex Mono 400 silently overwritten by 600 | Same subset ships one file per weight |
+| Empty-session dict shape | KeyError on 1-turn sessions | The exact case the layout exists to hold |
+| Queue ordered purely by date | Opened on a transcript reading "quota" / "#" | Nothing to judge; burns tagger attention |
+
+## Deferred
+
+* The dashboard `Session` tab lands on the most expensive session; there is no
+  session picker. Fine while the sessions table is the way in.
+* `tag_list.html` and the older `session_activity` / `activity_breakdown` /
+  `sessions_list` query paths are now unused by any template. Left in place
+  rather than deleted in the same change that added their replacements.
+* Transcript paging ("Load next 20 turns") is not built; the tagging page has
+  three fixed transcript modes instead.
