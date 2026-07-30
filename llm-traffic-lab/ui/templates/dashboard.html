@@ -60,30 +60,72 @@
         {{ daily.count }} days had any spend</span>
     </div>
 
-    {# preserveAspectRatio="none" would stretch the bars horizontally on a wide
-       card and squash the rounded ends; the viewBox is sized to the day count
-       so each column keeps its proportions instead. #}
-    <svg viewBox="0 0 1140 96" style="width:100%;height:96px;overflow:visible"
-         role="img" aria-label="Spend per day">
-      {% set n = daily.days|length %}
-      {% set bw = 1140.0 / n %}
-      {% for d in daily.days %}
-        {% set h = [d.height_pct * 0.78, 1.5]|max %}
-        <rect x="{{ loop.index0 * bw + 1 }}" y="{{ 78 - h }}"
-              width="{{ [bw - 2, 1.5]|max }}" height="{{ h }}" rx="1.5"
-              {# A zero day is drawn as a hairline on the baseline in --line,
-                 not omitted: a missing column and a $0 column mean different
-                 things, and only one of them is true here. #}
-              fill="{{ 'var(--line)' if d.zero else 'var(--gold)' }}">
-          <title>{{ d.date.strftime('%b %-d') }} — {{ d.cost|money }}</title>
-        </rect>
-      {% endfor %}
-      <line x1="0" y1="78" x2="1140" y2="78" stroke="var(--line-soft)" stroke-width="1"/>
-    </svg>
+    {# The plot sits on its own black ground in BOTH themes, so the bar
+       gradient is fixed rather than theme-derived: the surface behind it never
+       changes, so neither should the ink on it. #}
+    <div id="dailywrap" style="position:relative;background:#0a0a08;
+                border:1px solid var(--line-soft);border-radius:var(--radius-md);
+                padding:14px 12px 10px">
+      <svg id="dailysvg" viewBox="0 0 1140 110" preserveAspectRatio="none"
+           style="width:100%;height:120px;display:block" role="img"
+           aria-label="Spend per day">
+        <defs>
+          {# Matches --grad-gold's stops so the bars read as the same metal as
+             the figures and tabs. SVG fill cannot take a CSS linear-gradient,
+             so the stops are restated here. #}
+          <linearGradient id="goldbar" x1="0" y1="1" x2="0.35" y2="0">
+            <stop offset="0%"   stop-color="#7c5f20"/>
+            <stop offset="30%"  stop-color="#c39c46"/>
+            <stop offset="62%"  stop-color="#e8cf8f"/>
+            <stop offset="86%"  stop-color="#fff6d8"/>
+            <stop offset="100%" stop-color="#e2c689"/>
+          </linearGradient>
+        </defs>
 
-    <div class="mono t3" style="display:flex;justify-content:space-between;font-size:11px">
+        {% set n = daily.days|length %}
+        {% set bw = 1140.0 / n %}
+
+        {# Average line, drawn UNDER the bars so it never hides a value. #}
+        {% set ay = 86 - (daily.avg_pct * 0.72) %}
+        <line x1="0" y1="{{ ay }}" x2="1140" y2="{{ ay }}"
+              stroke="var(--green)" stroke-width="1.5" stroke-dasharray="4 4" opacity=".9"/>
+
+        {% for d in daily.days %}
+          {% set h = [d.height_pct * 0.72, 2]|max %}
+          <rect x="{{ loop.index0 * bw + 1.5 }}" y="{{ 86 - h }}"
+                width="{{ [bw - 3, 1.5]|max }}" height="{{ h }}" rx="1.5"
+                {# A zero day keeps a visible stub in a muted ink: an omitted
+                   column and a $0 column mean different things. #}
+                fill="{{ '#3a3a30' if d.zero else 'url(#goldbar)' }}"/>
+        {% endfor %}
+
+        <line x1="0" y1="86" x2="1140" y2="86" stroke="#2a2a22" stroke-width="1"/>
+
+        {# Full-height transparent hit targets, one per day, ON TOP. Without
+           these the tooltip is only reachable on the painted bar -- and the
+           days most worth inspecting are the short and zero ones, which are
+           2px tall and effectively unhittable. #}
+        {% for d in daily.days %}
+          <rect class="dayhit" x="{{ loop.index0 * bw }}" y="0"
+                width="{{ bw }}" height="110" fill="transparent"
+                data-date="{{ d.date.strftime('%a %b %-d') }}"
+                data-cost="{{ d.cost|money }}"
+                data-zero="{{ 1 if d.zero else 0 }}"/>
+        {% endfor %}
+      </svg>
+
+      <div id="dailyline" style="position:absolute;top:14px;bottom:10px;width:1px;
+           background:rgba(255,255,255,.28);display:none;pointer-events:none"></div>
+      <div id="dailytip" style="position:absolute;display:none;pointer-events:none;
+           background:#16160f;border:1px solid var(--line);border-radius:6px;
+           padding:6px 9px;font-size:12px;color:#eae7dc;white-space:nowrap;
+           box-shadow:0 6px 18px rgba(0,0,0,.55);z-index:5"></div>
+    </div>
+
+    <div class="mono t3" style="display:flex;justify-content:space-between;font-size:11px;margin-top:6px">
       <span>{{ daily.days[0].date.strftime('%b %-d') }}</span>
-      <span>{{ daily.total|money }} over {{ daily.count }} days</span>
+      <span><span style="color:var(--green)">— —</span>
+        avg {{ daily.avg|money }}/day · {{ daily.total|money }} over {{ daily.count }} days</span>
       <span>{{ daily.days[-1].date.strftime('%b %-d') }}</span>
     </div>
   </div>
@@ -403,4 +445,56 @@
 </div>
 
 </div>
+
+{# Hover layer for the daily chart. A native <title> tooltip was the previous
+   behaviour and failed on exactly the days worth inspecting: it needs ~1s of
+   dwell, and on a zero or near-zero day the painted bar is 2px tall, so there
+   was effectively nothing to hover. Hit targets are full-height columns, so
+   every day is reachable anywhere in the plot. #}
+<script>
+  (function () {
+    var wrap = document.getElementById('dailywrap');
+    if (!wrap) return;
+    var svg = document.getElementById('dailysvg');
+    var tip = document.getElementById('dailytip');
+    var rule = document.getElementById('dailyline');
+    var hits = svg.querySelectorAll('.dayhit');
+    var active = null;
+
+    function show(hit, clientX) {
+      var wb = wrap.getBoundingClientRect();
+      var hb = hit.getBoundingClientRect();
+      var zero = hit.dataset.zero === '1';
+      tip.innerHTML = '<b>' + hit.dataset.date + '</b> &nbsp; ' +
+        (zero ? '<span style="color:#7a8070">no spend</span>' : hit.dataset.cost);
+      tip.style.display = 'block';
+      rule.style.display = 'block';
+      var centre = hb.left + hb.width / 2 - wb.left;
+      rule.style.left = centre + 'px';
+      // Keep the tooltip inside the card: past the midpoint it flips to the
+      // left of the cursor rather than overflowing the right edge.
+      var w = tip.offsetWidth;
+      var x = centre - w / 2;
+      x = Math.max(4, Math.min(x, wb.width - w - 4));
+      tip.style.left = x + 'px';
+      tip.style.top = '-6px';
+      if (active) active.setAttribute('fill', 'transparent');
+      hit.setAttribute('fill', 'rgba(255,255,255,.05)');
+      active = hit;
+    }
+
+    function hide() {
+      tip.style.display = 'none';
+      rule.style.display = 'none';
+      if (active) { active.setAttribute('fill', 'transparent'); active = null; }
+    }
+
+    hits.forEach(function (h) {
+      h.addEventListener('mouseenter', function (e) { show(h, e.clientX); });
+      h.addEventListener('mousemove', function (e) { show(h, e.clientX); });
+    });
+    wrap.addEventListener('mouseleave', hide);
+  })();
+</script>
+
 {% endblock %}

@@ -1463,7 +1463,13 @@ def daily_spend(cur, scope):
         r["height_pct"] = 100.0 * r["cost"] / peak
         r["zero"] = r["cost"] == 0
     top = max(rows, key=lambda r: r["cost"])
+    active = sum(1 for r in rows if not r["zero"])
+    # The average INCLUDING zero days is the real burn rate -- it is what the
+    # month actually costs per calendar day, and it is the figure a budget is
+    # tracked against. Averaging over active days only would flatter it by
+    # roughly 2x here (15 active days out of 29).
+    avg = total / len(rows)
     return {"days": rows, "peak": peak, "peak_date": top["date"],
-            "total": total, "count": len(rows),
-            "active": sum(1 for r in rows if not r["zero"]),
-            "avg_active": total / max(1, sum(1 for r in rows if not r["zero"]))}
+            "total": total, "count": len(rows), "active": active,
+            "avg": avg, "avg_pct": 100.0 * avg / peak if peak else 0,
+            "avg_active": total / max(1, active)}
