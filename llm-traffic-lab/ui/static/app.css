@@ -1,0 +1,589 @@
+/* Nocturne tokens + component classes for the Finops Hub.
+ *
+ * Ported from design/*.dc.html. The prototypes carried everything as inline
+ * styles -- a constraint of the prototyping tool, not a design decision -- so
+ * the repeated patterns are lifted into classes here. Token VALUES are
+ * reproduced exactly; the handover marks them final.
+ *
+ * Declared in three blocks so an explicit toggle always beats the OS
+ * preference in both directions: :root is dark (the default), then the light
+ * override by attribute, then the OS-preference fallback for visitors who have
+ * not toggled. The media block must come last and must exclude
+ * [data-theme=dark], or a user on a light OS could not choose dark.
+ */
+
+:root {
+  --bg: #0f1611;
+  --bg-image:
+    radial-gradient(1100px 520px at 12% -8%, rgba(132, 192, 150, .10), transparent 62%),
+    linear-gradient(158deg, #131b12 0%, #0d1410 48%, #17130a 100%);
+  --surface: linear-gradient(101deg, #221b0d, #33290f 24%, #3f3217 44%, #241d0e 66%, #2e2513);
+  --surface-2: #1a1509;
+  --text: #eae7dc;
+  --text-2: #b1b6a5;
+  --text-3: #7a8070;
+  --line: #5b4720;
+  --line-soft: #302714;
+  --gold: #d9b45f;
+  --green: #84c096;
+  --warn: #c98b4b;
+  --grad-gold: linear-gradient(101deg, #8a6a24, #e8cf8f 20%, #fff6d8 34%, #c39c46 52%, #7c5f20 72%, #e2c689);
+  --grad-green: linear-gradient(101deg, #1f4a33, #6fae86 22%, #cfead6 36%, #4a8b62 55%, #1c4230 74%, #8ac49c);
+  --grad-gold-dim: linear-gradient(101deg, #3a2e15, #6b562a 26%, #8d7539 46%, #4a3a1c 68%, #63502a);
+  --tab-ink: #221904;
+  --tab-ink-dim: #e6d9b6;
+  --bar-ink-measured: #0d2419;
+  --bar-ink-lead: #2b1f04;
+  --shadow-sm: 0 0 0 1px var(--line);
+  --shadow-md: 0 0 0 1px var(--line), 0 6px 18px rgba(0, 0, 0, .45);
+  --shadow-lg: 0 0 0 1px var(--line), 0 16px 40px rgba(0, 0, 0, .55);
+  color-scheme: dark;
+
+  /* Fonts are deliberately NOT fetched remotely -- this box may not resolve
+   * fonts.googleapis.com, and a blocked webfont costs a render-blocking
+   * timeout on every page. Self-hosting Inter / IBM Plex Mono / Noto Sans
+   * Hebrew as @font-face is a follow-up; until then these fall back cleanly.
+   * The Hebrew face matters: 78 captured turns are Hebrew. */
+  --font-heading: "Inter", system-ui, -apple-system, sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-hebrew: "Noto Sans Hebrew", "Arial Hebrew", "David", system-ui, sans-serif;
+
+  /* Nocturne spacing/radius, density 0.70x (design/ds/styles.css). Only the
+   * geometry is taken from that file -- its indigo palette is superseded by
+   * the gold/green tokens above, per the handover. */
+  --space-1: 2.8px;
+  --space-2: 5.6px;
+  --space-3: 8.4px;
+  --space-4: 11.2px;
+  --space-6: 16.8px;
+  --space-8: 22.4px;
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 14px;
+}
+
+:root[data-theme="light"] {
+  --bg: #cfdec7;
+  --bg-image:
+    radial-gradient(1100px 520px at 12% -8%, rgba(31, 84, 52, .22), transparent 66%),
+    linear-gradient(158deg, #c6d9bd 0%, #d2dfc8 46%, #e6dcbc 100%);
+  --surface: linear-gradient(101deg, #f6ebcb, #fdf6e2 24%, #fffcf1 44%, #f2e6c2 66%, #faf1d9);
+  --surface-2: #e3ddbe;
+  --text: #1c2318;
+  --text-2: #4b5343;
+  --text-3: #787f6d;
+  --line: #d8c690;
+  --line-soft: #ebe1c4;
+  --gold: #8a6b22;
+  --green: #2f6b46;
+  --warn: #8a5a1c;
+  --grad-gold: linear-gradient(101deg, #6b4f14, #b8912f 20%, #d9b45f 34%, #8a6a24 55%, #54400f 74%, #a8842b);
+  --grad-green: linear-gradient(101deg, #0f2e20, #2f6b46 22%, #4e9066 38%, #1c4a33 58%, #0c2418 78%, #357a4e);
+  --grad-gold-dim: linear-gradient(101deg, #e3d3a4, #f2e6c4 26%, #fdf6e0 46%, #e0cf9c 68%, #ecdeb4);
+  --tab-ink: #241a05;
+  --tab-ink-dim: #4a3a12;
+  --shadow-md: 0 0 0 1px var(--line), 0 6px 18px rgba(74, 58, 18, .16);
+  --shadow-lg: 0 0 0 1px var(--line), 0 16px 40px rgba(74, 58, 18, .22);
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    --bg: #cfdec7;
+    --bg-image:
+      radial-gradient(1100px 520px at 12% -8%, rgba(31, 84, 52, .22), transparent 66%),
+      linear-gradient(158deg, #c6d9bd 0%, #d2dfc8 46%, #e6dcbc 100%);
+    --surface: linear-gradient(101deg, #f6ebcb, #fdf6e2 24%, #fffcf1 44%, #f2e6c2 66%, #faf1d9);
+    --surface-2: #e3ddbe;
+    --text: #1c2318;
+    --text-2: #4b5343;
+    --text-3: #787f6d;
+    --line: #d8c690;
+    --line-soft: #ebe1c4;
+    --gold: #8a6b22;
+    --green: #2f6b46;
+    --warn: #8a5a1c;
+    --grad-gold: linear-gradient(101deg, #6b4f14, #b8912f 20%, #d9b45f 34%, #8a6a24 55%, #54400f 74%, #a8842b);
+    --grad-green: linear-gradient(101deg, #0f2e20, #2f6b46 22%, #4e9066 38%, #1c4a33 58%, #0c2418 78%, #357a4e);
+    --grad-gold-dim: linear-gradient(101deg, #e3d3a4, #f2e6c4 26%, #fdf6e0 46%, #e0cf9c 68%, #ecdeb4);
+    --tab-ink: #241a05;
+    --tab-ink-dim: #4a3a12;
+    --shadow-md: 0 0 0 1px var(--line), 0 6px 18px rgba(74, 58, 18, .16);
+    --shadow-lg: 0 0 0 1px var(--line), 0 16px 40px rgba(74, 58, 18, .22);
+    color-scheme: light;
+  }
+}
+
+/* ─── base ─────────────────────────────────────────────────────────────── */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--text);
+  background-color: var(--bg);
+  background-image: var(--bg-image, none);
+  background-attachment: fixed;
+  min-height: 100vh;
+  padding-bottom: 80px;
+}
+
+h1, h2, h3 {
+  font-family: var(--font-heading);
+  font-weight: 500;
+  line-height: 1.12;
+  letter-spacing: -.01em;
+  margin: 0;
+}
+
+a { color: var(--gold); text-underline-offset: 3px; }
+
+/* Never the browser default -- the gold ring is part of the design. */
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+::selection { background: rgba(217, 180, 95, .3); }
+
+.wrap { max-width: 1240px; margin: 0 auto; padding: 0 32px; }
+.wrap-wide { max-width: 1360px; margin: 0 auto; padding: 0 32px; }
+.wrap-narrow { max-width: 900px; margin: 0 auto; padding: 0 32px; }
+
+.mono { font-family: var(--mono); }
+.t2 { color: var(--text-2); }
+.t3 { color: var(--text-3); }
+.green { color: var(--green); }
+.warn { color: var(--warn); }
+
+/* ─── the four data states ─────────────────────────────────────────────── */
+/* The whole design rests on these never looking alike. Measured may be
+ * metallic and bold; inferred is lighter, dotted-underlined, and carries its
+ * confidence; absent is hatched with words; disputed is a warn glyph. */
+
+[data-metal="gold"] {
+  background-image: var(--grad-gold);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+[data-metal="green"] {
+  background-image: var(--grad-green);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Inferred. Never metallic, never bold -- see the handover's principle 2. */
+.inferred {
+  color: var(--text-2);
+  border-bottom: 1px dotted var(--text-3);
+  font-weight: 400;
+}
+
+.conf { font-family: var(--mono); font-size: 11px; color: var(--text-3); }
+
+.disputed { color: var(--warn); font-size: 11.5px; }
+
+/* Absent. A track, never a blank -- an empty bar reads as "zero", which is a
+ * different and wrong claim than "we do not know". */
+.hatch {
+  background-image: repeating-linear-gradient(135deg, var(--line) 0 2px, transparent 2px 7px);
+}
+
+.empty-note {
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+/* ─── header & nav ─────────────────────────────────────────────────────── */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background-color: var(--bg);
+  background-image: var(--bg-image, none);
+  background-attachment: fixed;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.topbar-row {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  padding: 14px 32px;
+  max-width: 1240px;
+  margin: 0 auto;
+}
+
+.topbar-row-2 {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 0 32px 12px;
+  max-width: 1240px;
+  margin: 0 auto;
+}
+
+.brand {
+  font-family: var(--font-heading);
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+
+.tagline { font-size: 12px; font-weight: 600; color: var(--text-2); }
+
+.tabs { display: flex; gap: 5px; margin-left: auto; }
+
+.tab {
+  padding: 6px 13px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  text-decoration: none;
+  color: var(--tab-ink-dim);
+  background-image: var(--grad-gold-dim);
+}
+
+.tab:hover { background-image: var(--grad-gold); color: var(--tab-ink); }
+
+.tab[aria-current="page"] {
+  background-image: var(--grad-gold);
+  color: var(--tab-ink);
+  font-weight: 500;
+  box-shadow: 0 1px 0 rgba(255, 244, 214, .35) inset;
+}
+
+.btn-theme {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: .08em;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.btn-theme:hover { border-color: var(--gold); color: var(--gold); }
+
+/* ─── controls ─────────────────────────────────────────────────────────── */
+
+.btn {
+  font-family: inherit;
+  font-size: 12.5px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.btn:hover { color: var(--text); }
+.btn[aria-pressed="true"] { background: var(--surface-2); color: var(--text); }
+
+.btn-green { border-color: var(--green); color: var(--green); }
+.btn-gold { border-color: var(--gold); color: var(--gold); }
+
+select, input[type="text"], input[type="search"], textarea {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+
+/* Segmented control -- the sessions-table account filter. */
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.seg a, .seg button {
+  padding: 4px 11px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  font: inherit;
+  font-size: 12.5px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.seg [aria-current="true"], .seg [aria-pressed="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+kbd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: var(--text-3);
+}
+
+/* ─── cards ────────────────────────────────────────────────────────────── */
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-lg);
+  padding: 22px 24px;
+}
+
+.card-lead { padding: 30px 34px 26px; }
+
+/* The inferred rail is framed differently on purpose: a dashed border plus the
+ * recessed surface, so it can never be mistaken for a billing figure. */
+.card-inferred {
+  background: var(--surface-2);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+}
+
+.kicker {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+h2.section {
+  font-size: 24px;
+  letter-spacing: -.01em;
+  margin: 52px 0 18px;
+}
+
+.sub { font-size: 12.5px; color: var(--text-3); margin-top: 4px; }
+
+.note { font-size: 11.5px; color: var(--text-3); }
+
+/* Hairline seams: a 1px grid gap over a line-soft ground reads as a rule
+ * without needing borders that double up at the joins. */
+.seams {
+  display: grid;
+  gap: 1px;
+  background: var(--line-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.seams > * { background-color: var(--bg); padding: 18px 20px; }
+
+/* ─── bars ─────────────────────────────────────────────────────────────── */
+
+.track {
+  background: var(--surface-2);
+  border-radius: 5px;
+  overflow: hidden;
+  display: flex;
+}
+
+.track-fill { background-image: var(--grad-gold); min-width: 3px; }
+
+.bar-row {
+  display: grid;
+  align-items: center;
+  gap: 16px;
+  padding: 7px 0;
+}
+
+/* Labels sit inside metal segments, so their ink is a token: the metals are
+ * light in the middle and these must survive a palette change. */
+.bar-ink-measured { color: var(--bar-ink-measured); }
+.bar-ink-lead { color: var(--bar-ink-lead); }
+
+/* ─── tables ───────────────────────────────────────────────────────────── */
+
+table.data {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+table.data thead tr { background: var(--surface-2); }
+
+table.data th {
+  text-align: left;
+  padding: 10px 14px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 400;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+/* Cost is the one measured column in the sessions table, so its header is
+ * green while every other header stays muted. */
+table.data th.measured { color: var(--green); }
+
+table.data td { padding: 11px 14px; border-bottom: 1px solid var(--line-soft); }
+table.data tbody tr:hover { background: var(--surface-2); }
+table.data .num { text-align: right; font-family: var(--mono); }
+
+.scroll { overflow-x: auto; }
+
+/* ─── session id chip ──────────────────────────────────────────────────── */
+
+.sid {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+  color: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.sid-chip {
+  font-family: var(--mono);
+  font-size: 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 5px 9px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+/* ─── transcript ───────────────────────────────────────────────────────── */
+
+.turn {
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  padding: 15px 18px;
+  margin-bottom: 10px;
+}
+
+.turn-lead { border-left: 2px solid var(--gold); }
+
+.turn-meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-3);
+  margin-bottom: 7px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.turn-body { font-size: 14.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Direction is detected per TURN, not per session: one conversation mixes
+ * Hebrew prompts with English tool output. */
+.turn-body[dir="rtl"] {
+  font-family: var(--font-hebrew);
+  text-align: right;
+  font-size: 15px;
+  line-height: 1.8;
+}
+
+/* The tagging page is the one screen whose whole job is reading. */
+.reading .turn-body { font-size: 14.5px; line-height: 1.65; }
+
+/* ─── chat ─────────────────────────────────────────────────────────────── */
+
+.bubble-user {
+  max-width: 70%;
+  margin-left: auto;
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  font-size: 14px;
+}
+
+/* Answers get no bubble, so they read as the app's own voice rather than as a
+ * counterpart in a chat. */
+.answer { max-width: 66ch; font-size: 15px; line-height: 1.65; }
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px 10px;
+  color: var(--text-3);
+}
+
+.chip-measured { border-color: var(--green); color: var(--green); }
+.chip-inferred { border-color: var(--line); color: var(--text-3); }
+
+.warn-box {
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+pre.sql {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  padding: 12px 14px;
+  overflow-x: auto;
+  color: var(--text-2);
+}
+
+/* ─── layout: two-column pages ─────────────────────────────────────────── */
+
+.cols-session {
+  display: grid;
+  grid-template-columns: 1fr 372px;
+  gap: 26px;
+  align-items: start;
+}
+
+.cols-tagging {
+  display: grid;
+  grid-template-columns: 1fr 356px;
+  gap: 26px;
+  align-items: start;
+}
+
+.sticky-rail { position: sticky; top: 66px; }
+
+/* Laptop-first, no mobile requirement -- but stack rather than squeeze, since
+ * a squeezed 372px rail makes the measured/inferred split unreadable. */
+@media (max-width: 1200px) {
+  .cols-session, .cols-tagging { grid-template-columns: 1fr; }
+  .sticky-rail { position: static; }
+}
+
+/* Nothing moves for decoration: this is an internal tool over an SSH tunnel. */
+@media (prefers-reduced-motion: no-preference) {
+  .btn, .tab, .sid { transition: none; }
+}

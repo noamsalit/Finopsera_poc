@@ -10,4 +10,5 @@ COPY ui/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY ui/app.py ui/queries.py .
 COPY ui/templates/ templates/
+COPY ui/static/ static/
 CMD ["python", "app.py"]

@@ -83,17 +83,48 @@ def logout():
 @app.route("/")
 @login_required
 def dashboard():
-    user = request.args.get("user") or None
+    """Scope is a month or full history; account filters the sessions table only.
+
+    Both live in the query string rather than the session, so a dashboard state
+    is a URL someone can paste into Slack -- which is the whole point of the
+    page being a demo surface.
+    """
+    scope = request.args.get("scope") or "all"
+    account = request.args.get("account") or "All"
     with admin_conn().cursor() as cur:
         data = dict(
-            totals=queries.totals(cur, user),
-            top_model=queries.top_model(cur, user),
-            timeseries=queries.tokens_over_time(cur, user),
-            users=queries.users(cur),
-            sessions=queries.sessions_list(cur, user, limit=100),
-            activity=queries.activity_breakdown(cur, user),
+            months=queries.available_months(cur),
+            scope_label=queries.scope_summary(cur, scope),
+            budget=queries.budget_panel(cur, scope),
+            activity=queries.cost_by_activity(cur, scope),
+            tasks=queries.task_costs(cur, scope),
+            accounts=queries.cost_by_account(cur, scope),
+            dist=queries.cost_distribution(cur, scope),
+            table=queries.sessions_table(cur, scope, account, limit=200),
+            tokens=queries.token_vs_cost(cur, scope),
+            trust=queries.trust_tiles(cur, scope),
         )
-    return render_template("dashboard.html", selected_user=user, **data)
+    return render_template("dashboard.html", scope=scope, account=account, **data)
+
+
+@app.route("/session/")
+@login_required
+def session_latest():
+    """The Session nav tab needs a target before a session is chosen. Land on the
+    most expensive one: it is the session anybody demoing this would open first,
+    and it is the one that exercises every edge case the layout has to hold."""
+    with admin_conn().cursor() as cur:
+        cur.execute(f"""
+            select tc.session_id
+            from token_counters tc
+            join raw_data r on r.id = tc.raw_id
+                           and split_part(r.path, '?', 1) = '/v1/messages'
+            group by 1 order by {queries._cost_sql()} desc limit 1
+        """)
+        row = cur.fetchone()
+    if not row:
+        return redirect(url_for("dashboard"))
+    return redirect(url_for("session_view", session_id=row[0]))
 
 
 @app.route("/tag")
@@ -301,6 +332,38 @@ def chat_ask():
     if not question:
         return jsonify({"error": "empty question"})
     return jsonify(answer_question(question))
+
+
+@app.template_filter("money")
+def _money(v):
+    """$0.0004 -> "$0.0004"; $338.15 -> "$338.15"; $99662 -> "$99,662".
+
+    Sub-cent values keep four decimals instead of rounding to $0.00: 14 of 78
+    sessions round to zero, and printing "$0.00" for a session that did cost
+    something is the kind of small lie that makes a finance page untrustworthy.
+    """
+    if v is None:
+        return "—"
+    v = float(v)
+    if v and abs(v) < 0.01:
+        return "${:,.4f}".format(v)
+    if abs(v) >= 10000:
+        return "${:,.0f}".format(v)
+    return "${:,.2f}".format(v)
+
+
+@app.template_filter("pct")
+def _pct(v, places=None):
+    if v is None:
+        return "—"
+    v = float(v)
+    if places is not None:
+        return "{:.{p}f}%".format(v, p=places)
+    # Two places below 1%, not below 0.1%. Spend against a $100k budget lives
+    # entirely in this range -- at one decimal the panel reads "0.4%" and every
+    # activity row collapses to "0.1%", losing the comparison the card exists
+    # to make. The handover's own figures ("0.34%") assume two places here.
+    return ("{:.2f}%" if v < 1 else "{:.1f}%").format(v)
 
 
 @app.template_filter("n")

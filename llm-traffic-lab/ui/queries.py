@@ -523,3 +523,554 @@ def untagged_sessions(cur, limit=200):
     for row in rows:
         row["user_name"] = display_user(row["user"])
     return rows
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Nocturne design port. See docs/plans/2026-07-30-design-port.md.
+#
+# Two things about this layer differ from the queries above it:
+#
+#  1. Classification is read from `worker_findings`, NOT `turn_classification`.
+#     The passthrough table holds 155 rows where worker_findings holds 3,608 for
+#     the same worker -- backfill_findings.py only ever wrote the latter. Using
+#     the passthrough would report 2% coverage instead of 53%.
+#  2. Every figure is scoped by month or by full history, so the SQL takes a
+#     scope clause rather than assuming all time.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# A placeholder, NOT a measured figure. The design leads with spend against
+# budget, and no budget exists in the database. Everything derived from this is
+# arithmetic on an invented number, so none of it may carry the "measured"
+# green treatment -- the design uses gold for these, which is why that matters.
+BUDGET_USD = 100_000.0
+
+# Buckets a classifier can assign. Two distinct absences follow it, and they are
+# NOT the same thing:
+#   "unclassified"   -- a classifier looked and could not tell
+#   "not classified" -- no classifier has ever run on this turn
+# The design has one hatched bucket; collapsing these would overstate coverage.
+GAP_UNCLASSIFIED = "unclassified"
+GAP_NOT_RUN = "not yet classified"
+
+# The bucket a session is labelled with, per worker: highest-confidence entry
+# across the session's turns. Extracted as SQL because it is needed inside
+# aggregate queries.
+_TOP_BUCKET = """
+    (select e->>'bucket'
+       from jsonb_array_elements(wf.result) e
+      order by (e->>'confidence')::float desc
+      limit 1)
+"""
+
+
+def scope_clause(scope):
+    """-> (sql_fragment, params) restricting sessions by started_at.
+
+    scope is 'all' or 'YYYY-MM'. Anything unrecognised falls back to all
+    history rather than raising -- a bad query string should not 500 a
+    dashboard.
+    """
+    if scope and scope != "all" and len(scope) == 7 and scope[4] == "-":
+        return (" and s.started_at >= %(m_start)s::date"
+                " and s.started_at < (%(m_start)s::date + interval '1 month')",
+                {"m_start": scope + "-01"})
+    return ("", {})
+
+
+def available_months(cur):
+    """Months that actually contain sessions, newest first.
+
+    Data-driven so the select grows as capture accumulates -- the design ships
+    with one option only because capture began 2026-07-09.
+    """
+    cur.execute("""
+        select distinct to_char(date_trunc('month', started_at), 'YYYY-MM') m,
+                        to_char(date_trunc('month', started_at), 'FMMonth YYYY') label
+        from sessions where started_at is not null order by 1 desc
+    """)
+    return [{"value": m, "label": label} for m, label in cur.fetchall()]
+
+
+def scope_summary(cur, scope):
+    """The resolved-range line under the month picker."""
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        select count(*), min(s.started_at)::date, max(s.started_at)::date
+        from sessions s where true {where}
+    """, params)
+    n, lo, hi = cur.fetchone()
+    if scope == "all" or not lo:
+        first = lo.strftime("%b %-d, %Y") if lo else "—"
+        return f"{first} – today · full history · {n} sessions"
+    return (f"{lo.strftime('%b %-d')} – {hi.strftime('%b %-d, %Y')}"
+            f" · {n} session{'s' if n != 1 else ''}")
+
+
+def budget_panel(cur, scope):
+    """Lead card: spend against budget, plus the by-vendor rows.
+
+    "Projected full month" divides by days elapsed, not days in month -- 12 days
+    into a month at $100/day projects $310, and dividing by 31 would report $39
+    and read as being comfortably under budget.
+    """
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        select coalesce({_cost_sql()}, 0),
+               count(distinct s.session_id),
+               min(s.started_at)::date, max(s.started_at)::date
+        from sessions s
+        left join token_counters tc on tc.session_id = s.session_id
+        left join raw_data r on r.id = tc.raw_id
+                            and split_part(r.path, '?', 1) = '/v1/messages'
+        where true {where}
+    """, params)
+    total, sessions, lo, hi = cur.fetchone()
+    total = float(total or 0)
+
+    days = 1
+    if lo and hi:
+        days = max(1, (hi - lo).days + 1)
+    projected = (total / days) * 31 if scope != "all" else None
+
+    return {
+        "total": total,
+        "sessions": sessions,
+        "budget": BUDGET_USD,
+        "pct_used": 100.0 * total / BUDGET_USD if BUDGET_USD else 0,
+        "remaining": BUDGET_USD - total,
+        # min-width in CSS keeps a sub-pixel bar visible; 0.34% of the width
+        # would otherwise round to nothing and read as "no spend".
+        "bar_pct": max(0.35, 100.0 * total / BUDGET_USD) if BUDGET_USD else 0,
+        "projected": projected,
+        "days": days,
+        "range_label": (f"{lo.strftime('%b %-d, %Y')} – today" if scope == "all" and lo
+                        else f"{lo.strftime('%b %-d')} – {hi.strftime('%b %-d, %Y')}"
+                        if lo else "—"),
+        # Unconnected vendors are shown on purpose: finance needs to see that
+        # the budget covers providers that are not wired up yet.
+        "vendors": [
+            {"name": "Anthropic · Claude", "cost": total, "connected": True},
+            {"name": "OpenAI", "cost": None, "connected": False},
+            {"name": "Google Gemini", "cost": None, "connected": False},
+        ],
+    }
+
+
+def cost_by_activity(cur, scope, worker="tool_use_fingerprint"):
+    """Cost per activity bucket, with the two absences kept separate.
+
+    Joins turn cost to the per-turn classification. Turns no classifier has seen
+    fall out of the join and are counted as GAP_NOT_RUN -- they are the single
+    largest slice today (40.5% of spend), and folding them into "unclassified"
+    would claim a classifier had an opinion it never formed.
+    """
+    where, params = scope_clause(scope)
+    params = dict(params, worker=worker)
+    cur.execute(f"""
+        with turn_cost as (
+            select tc.raw_id, {_cost_sql()} as cost
+            from token_counters tc
+            join raw_data r on r.id = tc.raw_id
+                           and split_part(r.path, '?', 1) = '/v1/messages'
+            join sessions s on s.session_id = tc.session_id
+            where true {where}
+            group by tc.raw_id
+        ), labelled as (
+            select wf.raw_id, {_TOP_BUCKET} as bucket
+            from worker_findings wf
+            where wf.worker_name = %(worker)s and wf.target = 'classification'
+        )
+        select coalesce(l.bucket, %(gap)s) as bucket,
+               count(*) as turns, coalesce(sum(t.cost), 0) as cost
+        from turn_cost t
+        left join labelled l on l.raw_id = t.raw_id
+        group by 1 order by 3 desc
+    """, dict(params, gap=GAP_NOT_RUN))
+
+    rows = [{"bucket": b, "turns": n, "cost": float(c or 0)} for b, n, c in cur.fetchall()]
+    total = sum(r["cost"] for r in rows) or 1.0
+    biggest = max((r["cost"] for r in rows), default=1.0) or 1.0
+    for r in rows:
+        r["is_gap"] = r["bucket"] in (GAP_UNCLASSIFIED, GAP_NOT_RUN)
+        r["pct_of_budget"] = 100.0 * r["cost"] / BUDGET_USD if BUDGET_USD else 0
+        r["pct_of_spend"] = 100.0 * r["cost"] / total
+        # Bars scale to the largest row INCLUDING the gaps, so the gap's size is
+        # honest rather than flattered by being excluded from the scale.
+        r["bar_pct"] = 100.0 * r["cost"] / biggest
+        r["label"] = r["bucket"].replace("_", " ")
+    # Real categories first by cost, then the gaps -- the design puts the gap
+    # below a dashed rule, so the template needs them last regardless of size.
+    rows.sort(key=lambda r: (r["is_gap"], -r["cost"]))
+    return {"rows": rows, "total": total,
+            "gap_cost": sum(r["cost"] for r in rows if r["is_gap"]),
+            "gap_pct": 100.0 * sum(r["cost"] for r in rows if r["is_gap"]) / total}
+
+
+def cost_by_account(cur, scope):
+    """3-up account strip. Ordered by cost so the leader takes the metal."""
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        select s.account_user, coalesce({_cost_sql()}, 0) cost,
+               count(distinct s.session_id) sessions
+        from sessions s
+        left join token_counters tc on tc.session_id = s.session_id
+        left join raw_data r on r.id = tc.raw_id
+                            and split_part(r.path, '?', 1) = '/v1/messages'
+        where s.account_user is not null {where}
+        group by 1 order by 2 desc
+    """, params)
+    rows = [{"account": a, "name": display_user(a), "cost": float(c or 0), "sessions": n}
+            for a, c, n in cur.fetchall()]
+    top = rows[0]["cost"] if rows else 1.0
+    for i, r in enumerate(rows):
+        r["lead"] = (i == 0)
+        r["bar_pct"] = 100.0 * r["cost"] / top if top else 0
+        r["pct_of_budget"] = 100.0 * r["cost"] / BUDGET_USD if BUDGET_USD else 0
+    return rows
+
+
+def cost_distribution(cur, scope):
+    """Log-scale dot strip: one dot per session.
+
+    Log because the median session is $0.14 and the max is $140.86 -- a linear
+    axis is one spike and 72 slivers. x maps $0.001 (x=40) to $100 (x=1120)
+    across five decades, matching the design's gridline positions exactly.
+
+    Vertical jitter is derived from the session id, not a PRNG: the chart is
+    re-rendered on every request, and a random y would make the dots dance
+    between page loads on a page that is otherwise static.
+    """
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        select s.session_id, coalesce({_cost_sql()}, 0) cost
+        from sessions s
+        left join token_counters tc on tc.session_id = s.session_id
+        left join raw_data r on r.id = tc.raw_id
+                            and split_part(r.path, '?', 1) = '/v1/messages'
+        where true {where}
+        group by 1 order by 2 desc
+    """, params)
+    raw = [(sid, float(c or 0)) for sid, c in cur.fetchall()]
+    costs = sorted((c for _, c in raw), reverse=True)
+    if not costs:
+        return None
+
+    import math
+    total = sum(costs) or 1.0
+    n = len(costs)
+    median = costs[n // 2] if n % 2 else (costs[n // 2 - 1] + costs[n // 2]) / 2
+    top3 = sum(costs[:3])
+
+    def log_x(v):
+        # Clamp: $0.00 sessions have no logarithm. They pin to the left edge,
+        # which is truthful -- they are below the smallest decade shown.
+        v = max(v, 0.001)
+        return round(40 + ((math.log10(v) + 3) / 5) * 1080, 1)
+
+    dots = []
+    for sid, c in raw:
+        # Stable per-session jitter: bottom 32 bits of the id's own digits.
+        h = int("".join(ch for ch in sid if ch.isdigit())[:9] or "0")
+        dots.append({
+            "x": log_x(c), "y": round(28 + (h % 620) / 10.0, 1),
+            "r": 5.5 if c > 20 else 4 if c > 1 else 3.2,
+            "session_id": sid, "cost": c,
+        })
+
+    return {
+        "dots": dots,
+        "median": median, "median_x": log_x(median),
+        "max": costs[0], "max_x": log_x(costs[0]),
+        "max_session": raw[0][0] if raw else None,
+        "top3_pct": 100.0 * top3 / total,
+        "ratio": costs[0] / median if median else 0,
+        "gridlines": [(40, "$0.001"), (256, "$0.01"), (472, "$0.10"),
+                      (688, "$1"), (904, "$10"), (1120, "$100")],
+    }
+
+
+_IS_TEST_TICKET = _re.compile(r"^TEST-\d+$", _re.I)
+
+
+def task_costs(cur, scope):
+    """Average price of a task, by activity type.
+
+    Renders its empty state today: only 2 sessions have any ticket correlation
+    and 46 of 73 have no attribution at all. That is the point -- this card is
+    the argument for FHP-45 (correlator backfill), so it ships showing the gap
+    rather than being omitted or faked.
+    """
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        with sess as (
+            select s.session_id, s.task_ids, coalesce({_cost_sql()}, 0) cost
+            from sessions s
+            left join token_counters tc on tc.session_id = s.session_id
+            left join raw_data r on r.id = tc.raw_id
+                                and split_part(r.path, '?', 1) = '/v1/messages'
+            where true {where}
+            group by 1, 2
+        )
+        select session_id, task_ids, cost from sess
+    """, params)
+    rows = cur.fetchall()
+
+    attributed, unattributed = [], 0
+    for sid, task_ids, cost in rows:
+        top = session_tickets(task_ids)["top"]
+        # TEST-555/777/999 are regex hits from synthetic traffic used while
+        # building the ingest path -- real ticket ids, structurally, but no real
+        # work behind them. They are excluded here rather than deleted from
+        # task_ids, because the rows are also evidence of what the regex worker
+        # did and deleting them is not reversible.
+        if top and _IS_TEST_TICKET.match(top["ticket_id"]):
+            top = None
+        if top:
+            attributed.append({"session_id": sid, "ticket": top["ticket_id"],
+                               "cost": float(cost or 0)})
+        else:
+            unattributed += 1
+
+    per_ticket = {}
+    for a in attributed:
+        e = per_ticket.setdefault(a["ticket"], {"ticket": a["ticket"], "cost": 0.0, "sessions": 0})
+        e["cost"] += a["cost"]
+        e["sessions"] += 1
+    tickets = sorted(per_ticket.values(), key=lambda x: -x["cost"])
+    total = sum(t["cost"] for t in tickets)
+
+    return {
+        "tickets": tickets,
+        "task_count": len(tickets),
+        "avg": (total / len(tickets)) if tickets else None,
+        "total": total,
+        "attributed_sessions": len(attributed),
+        "unattributed": unattributed,
+        "sessions": len(rows),
+    }
+
+
+def trust_tiles(cur, scope):
+    """The four "how much of this can you trust" tiles.
+
+    Billing coverage is measured; the other three are all statements about how
+    incomplete the inferred data is. Classifier agreement compares the two
+    workers' top bucket per session, over sessions where BOTH ran -- comparing
+    over all sessions would report a low number that mostly reflects missing
+    coverage rather than actual disagreement.
+    """
+    where, params = scope_clause(scope)
+
+    cur.execute(f"""
+        select count(*) filter (where tc.raw_id is not null), count(*)
+        from raw_data r
+        left join token_counters tc on tc.raw_id = r.id
+        join sessions s on s.session_id = r.session_id
+        where split_part(r.path, '?', 1) = '/v1/messages' {where}
+    """, params)
+    priced, turns = cur.fetchone()
+
+    cur.execute(f"""
+        select count(*) filter (where s.task_ids is not null
+                                 and s.task_ids <> '{{}}'::jsonb
+                                 and exists (select 1 from jsonb_each(s.task_ids) kv
+                                             where jsonb_array_length(kv.value) > 0)),
+               count(*)
+        from sessions s where true {where}
+    """, params)
+    attributed, sessions = cur.fetchone()
+
+    # Agreement is measured PER TURN and only over real buckets. Three
+    # granularities give three very different answers on the same data:
+    #   per session, any bucket   -> 70%
+    #   per turn, any bucket      -> 29%
+    #   per turn, real buckets    -> 22%   <- this one
+    # The first two are inflated by both workers saying "unclassified", which
+    # is not agreement about what the work was -- it is two workers declining
+    # to answer. Session level compounds it further, because collapsing a
+    # session to its single highest-confidence bucket discards every turn the
+    # workers disagreed on. The tile exists to convey that the inferred data
+    # cannot be trusted yet, so it must not report the flattering number.
+    cur.execute(f"""
+        with tops as (
+            select wf.raw_id, wf.worker_name, {_TOP_BUCKET} bucket
+            from worker_findings wf
+            join sessions s on s.session_id = wf.session_id
+            where wf.target = 'classification' {where}
+        ), per_turn as (
+            select raw_id,
+                   max(bucket) filter (where worker_name = 'tool_use_fingerprint') a,
+                   max(bucket) filter (where worker_name = 'activity_classifier_llm') b
+            from tops group by 1
+        )
+        select count(*) filter (where a = b and a <> %(uncl)s),
+               count(*) filter (where a is not null and b is not null
+                                 and a <> %(uncl)s and b <> %(uncl)s)
+        from per_turn
+    """, dict(params, uncl=GAP_UNCLASSIFIED))
+    agree, both = cur.fetchone()
+
+    cur.execute("select count(distinct session_id) from session_tags")
+    tagged = cur.fetchone()[0]
+
+    return {
+        "billing_pct": 100.0 * priced / turns if turns else 0,
+        "turns": turns,
+        "attribution_pct": 100.0 * attributed / sessions if sessions else 0,
+        "attributed": attributed, "sessions": sessions,
+        "agreement_pct": 100.0 * agree / both if both else None,
+        "agree": agree, "both": both,
+        # Named so the template can state the denominator honestly.
+        "agreement_basis": "turns where both classifiers named a real bucket",
+        "tagged": tagged,
+    }
+
+
+def token_vs_cost(cur, scope):
+    """The "tokens are not the bill" pair of strips.
+
+    Two stacked bars whose shapes disagree: cache read is 97.5% of volume and
+    67% of cost, input is 0.16% of volume and bills at full rate. Showing either
+    number alone invites the wrong conclusion, which is the entire point of the
+    card.
+    """
+    where, params = scope_clause(scope)
+    rate = lambda field, kind: "sum(tc.{} * (case {} else 0 end))".format(
+        field, " ".join(f"when tc.model = '{m}' then {r[kind]}" for m, r in PRICING.items()))
+    cur.execute(f"""
+        select coalesce(sum(tc.cache_read_tokens), 0),
+               coalesce({rate('cache_read_tokens', 'in')}, 0) * {CACHE_READ_MULTIPLIER} / 1e6,
+               coalesce(sum(tc.cache_creation_tokens), 0),
+               coalesce({rate('cache_creation_tokens', 'in')}, 0) * {CACHE_WRITE_MULTIPLIER} / 1e6,
+               coalesce(sum(tc.output_tokens), 0),
+               coalesce({rate('output_tokens', 'out')}, 0) / 1e6,
+               coalesce(sum(tc.input_tokens), 0),
+               coalesce({rate('input_tokens', 'in')}, 0) / 1e6
+        from token_counters tc
+        join raw_data r on r.id = tc.raw_id
+                       and split_part(r.path, '?', 1) = '/v1/messages'
+        join sessions s on s.session_id = tc.session_id
+        where true {where}
+    """, params)
+    cr, crc, cw, cwc, out, outc, inp, inpc = cur.fetchone()
+    rows = [
+        {"name": "Cache read", "tokens": cr, "cost": float(crc or 0), "kind": "green"},
+        {"name": "Cache write", "tokens": cw, "cost": float(cwc or 0), "kind": "green-dim"},
+        {"name": "Output", "tokens": out, "cost": float(outc or 0), "kind": "gold"},
+        {"name": "Input", "tokens": inp, "cost": float(inpc or 0), "kind": "gold-flat"},
+    ]
+    tok_total = sum(r["tokens"] for r in rows) or 1
+    cost_total = sum(r["cost"] for r in rows) or 1.0
+    for r in rows:
+        r["vol_pct"] = 100.0 * r["tokens"] / tok_total
+        r["cost_pct"] = 100.0 * r["cost"] / cost_total
+    return {"rows": rows, "tokens": tok_total, "cost": cost_total,
+            "input": rows[3]}
+
+
+def sessions_table(cur, scope, account=None, limit=200):
+    """The dashboard sessions table: cost (measured) beside activity and task
+    (both inferred), with the disputed state computed per session.
+
+    "Disputed" means the two classifiers named different real buckets for this
+    session. Two workers both saying "unclassified" is not a dispute, it is two
+    workers declining -- so that case is excluded, same reasoning as the
+    agreement tile.
+    """
+    where, params = scope_clause(scope)
+    acct = None
+    if account and account != "All":
+        acct = next((k for k, v in USER_NAMES.items() if v == account), account)
+    params = dict(params, acct=acct, uncl=GAP_UNCLASSIFIED)
+
+    cur.execute(f"""
+        with cost as (
+            select tc.session_id, {_cost_sql()} c
+            from token_counters tc
+            join raw_data r on r.id = tc.raw_id
+                           and split_part(r.path, '?', 1) = '/v1/messages'
+            group by 1
+        ), tops as (
+            select wf.session_id, wf.worker_name, {_TOP_BUCKET} bucket,
+                   (select max((e->>'confidence')::float)
+                      from jsonb_array_elements(wf.result) e) conf
+            from worker_findings wf where wf.target = 'classification'
+        ), ranked as (
+            -- A session's label is the REAL bucket covering the most of its
+            -- turns, not the highest-confidence one. The fingerprint emits
+            -- "unclassified" at confidence 1.0 whenever it cannot tell, so
+            -- ranking by confidence hands every session to "unclassified" and
+            -- buries a genuine "development" at 0.6. Ranking by turn count with
+            -- unclassified pushed last gives the label the session earned;
+            -- unclassified survives only when nothing else was ever found.
+            select session_id, worker_name, bucket, count(*) n, avg(conf) conf,
+                   row_number() over (
+                     partition by session_id, worker_name
+                     order by (bucket = %(uncl)s), count(*) desc, bucket
+                   ) rk
+            from tops where bucket is not null
+            group by 1, 2, 3
+        ), cls as (
+            select session_id,
+                   max(bucket) filter (where worker_name = 'tool_use_fingerprint') fp,
+                   max(bucket) filter (where worker_name = 'activity_classifier_llm') llm,
+                   max(conf)   filter (where worker_name = 'tool_use_fingerprint') fp_conf,
+                   max(conf)   filter (where worker_name = 'activity_classifier_llm') llm_conf
+            from ranked where rk = 1 group by 1
+        )
+        select s.session_id, s.account_user, s.started_at, s.turn_count,
+               coalesce(c.c, 0), s.task_ids,
+               cls.fp, cls.llm, greatest(coalesce(cls.fp_conf,0), coalesce(cls.llm_conf,0)),
+               (cls.fp is not null and cls.llm is not null and cls.fp <> cls.llm
+                and cls.fp <> %(uncl)s and cls.llm <> %(uncl)s) as disputed
+        from sessions s
+        left join cost c on c.session_id = s.session_id
+        left join cls on cls.session_id = s.session_id
+        where (%(acct)s::text is null or s.account_user = %(acct)s::text) {where}
+        order by coalesce(c.c, 0) desc
+        limit {int(limit)}
+    """, params)
+
+    rows = []
+    for (sid, user, started, turns, cost, task_ids,
+         fp, llm, conf, disputed) in cur.fetchall():
+        tickets = session_tickets(task_ids)
+        top = tickets["top"]
+        if top and _IS_TEST_TICKET.match(top["ticket_id"]):
+            top = None
+        # Prefer the deterministic worker's label: it ran on 53% of turns where
+        # the LLM ran on 5%, so it is the one that usually has an opinion.
+        bucket = fp or llm
+        empty = (turns or 0) <= 1 and float(cost or 0) < 0.0005
+        rows.append({
+            "session_id": sid,
+            "short": (sid[:8] + "…" + sid[-4:]) if sid and len(sid) > 12 else sid,
+            "user_name": display_user(user),
+            "started": started,
+            "turns": turns or 0,
+            "cost": float(cost or 0),
+            # Above $100 the figure takes the metal: it is the number a buyer
+            # will point at, and it is measured, so it is allowed to shout.
+            "lead": float(cost or 0) > 100,
+            "empty": empty,
+            "activity": (bucket.replace("_", " ") if bucket
+                         else ("— no classification" if empty else GAP_NOT_RUN)),
+            "has_activity": bool(bucket),
+            "conf": float(conf or 0) if bucket else None,
+            "disputed": bool(disputed),
+            "task": top["ticket_id"] if top else ("— nothing to attribute" if empty else "—"),
+            "has_task": bool(top),
+            "task_conf": top["confidence"] if top and top["source"] == "correlated" else None,
+        })
+    shown = sum(r["cost"] for r in rows)
+    return {"rows": rows, "shown_cost": shown}
+
+
+def tagging_progress(cur):
+    """Queue progress for the tagging header: N of M sessions tagged."""
+    cur.execute("select count(distinct session_id) from session_tags")
+    tagged = cur.fetchone()[0]
+    cur.execute("select count(*) from sessions")
+    total = cur.fetchone()[0]
+    return {"tagged": tagged, "total": total,
+            "pct": 100.0 * tagged / total if total else 0}

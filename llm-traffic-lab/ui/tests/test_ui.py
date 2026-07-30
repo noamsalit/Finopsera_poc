@@ -160,3 +160,81 @@ def test_two_taggers_both_persist(db):
         db.commit()
         d = queries.session_detail(cur, "S1")
     assert {t["tagged_by"] for t in d["tags"]} == {"alice", "bob"}
+
+
+# ----------------------------------------------------- design-port queries ---
+# These four guard bugs that were live during the port and produced
+# plausible-looking wrong output rather than an error.
+
+def _classify(cur, raw_id, worker, entries):
+    """Insert a classification finding. `entries` is [(bucket, confidence)]."""
+    import json
+    cur.execute(
+        "insert into worker_findings (raw_id, session_id, scope, worker_name, target, result) "
+        "values (%s,'S1','turn',%s,'classification',%s::jsonb)",
+        (raw_id, worker, json.dumps([{"bucket": b, "confidence": c} for b, c in entries])))
+
+
+def test_session_bucket_is_the_mode_not_the_alphabetical_max(db):
+    """A session's label must be the bucket covering most turns.
+
+    The first implementation used `max(bucket)`, which is an ALPHABETICAL max.
+    "unclassified" sorts after every real bucket, so every session in the table
+    was labelled "unclassified" -- with a confident 1.00 beside it, because the
+    fingerprint emits unclassified at confidence 1.0 when it cannot tell.
+    """
+    with db.cursor() as cur:
+        cur.execute("insert into raw_data (id, dedupe_key, session_id, path, data, captured_at) "
+                    "values (3,'k3','S1','/v1/messages','{}'::jsonb, now())")
+        _classify(cur, 1, "tool_use_fingerprint", [("development", 0.6)])
+        _classify(cur, 3, "tool_use_fingerprint", [("development", 0.6)])
+        _classify(cur, 2, "tool_use_fingerprint", [("unclassified", 1.0)])
+        db.commit()
+        rows = queries.sessions_table(cur, "all", "All")["rows"]
+    assert rows and rows[0]["activity"] == "development", (
+        "two development turns must outweigh one unclassified turn")
+
+
+def test_agreement_excludes_mutual_unclassified(db):
+    """Both workers saying "unclassified" is not agreement about the work.
+
+    Counting it inflates the trust tile from 22% to 70% -- the tile exists to
+    say the inferred data is unreliable, so the flattering number defeats it.
+    """
+    with db.cursor() as cur:
+        _classify(cur, 1, "tool_use_fingerprint", [("unclassified", 1.0)])
+        _classify(cur, 1, "activity_classifier_llm", [("unclassified", 1.0)])
+        db.commit()
+        t = queries.trust_tiles(cur, "all")
+    assert t["both"] == 0, "a mutually-unclassified turn is not a comparison"
+    assert t["agreement_pct"] is None
+
+
+def test_absent_classification_is_not_folded_into_unclassified(db):
+    """"No classifier ran" and "a classifier could not tell" are different
+    claims, and merging them would understate the coverage gap."""
+    with db.cursor() as cur:
+        # A SECOND real turn. The fixture's raw_id=2 is a count_tokens call,
+        # which cost_by_activity excludes by design, so it cannot stand in for
+        # an unclassified turn here.
+        cur.execute("insert into raw_data (id, dedupe_key, session_id, path, data, captured_at) "
+                    "values (4,'k4','S1','/v1/messages','{}'::jsonb, now())")
+        cur.execute("insert into token_counters (raw_id, session_id, ts, model, input_tokens, "
+                    "output_tokens, cache_read_tokens) "
+                    "values (4,'S1',now(),'claude-sonnet-5',10,5,1000)")
+        _classify(cur, 1, "tool_use_fingerprint", [("unclassified", 1.0)])
+        db.commit()
+        buckets = {r["bucket"] for r in queries.cost_by_activity(cur, "all")["rows"]}
+    assert queries.GAP_UNCLASSIFIED in buckets, "turn 1 was labelled unclassified"
+    assert queries.GAP_NOT_RUN in buckets, "turn 4 has no classification and must stay separate"
+
+
+def test_sub_cent_costs_do_not_render_as_zero(client):
+    """14 of 78 sessions round to $0.00 at two decimals. Printing "$0.00" for a
+    session that did cost money is the kind of quiet lie that makes a finance
+    page untrustworthy."""
+    money = ui_app.app.jinja_env.filters["money"]
+    assert money(0.0004) == "$0.0004"
+    assert money(0) == "$0.0000" or money(0) == "$0.00"
+    assert money(140.8578) == "$140.86"
+    assert money(99641.5) == "$99,642"
