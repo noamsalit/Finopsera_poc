@@ -1,1 +1,5 @@
 .worktrees/
+
+# Design handoff bundles -- delivered per-machine (e.g. the lab VM at
+# ~/Finopsera_poc/design), not tracked in the repo.
+design/
