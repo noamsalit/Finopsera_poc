@@ -40,10 +40,33 @@ ADMIN_DSN = os.environ["UI_ADMIN_DSN"]
 READONLY_DSN = os.environ["UI_READONLY_DSN"]
 
 
+# The demo corpus lives in its own database, never mixed into the live tables:
+# the dashboard's argument is that its billing figures are measured, and
+# invented rows alongside real ones make every figure unverifiable. The choice
+# is sticky per browser session so it survives navigation, and every page shows
+# a banner while it is on -- a demo you cannot tell from production is a
+# liability, not a feature.
+DEMO_DSN = os.environ.get("UI_DEMO_DSN", "")
+
+
+def use_demo():
+    return bool(DEMO_DSN) and session.get("corpus") == "demo"
+
+
 def admin_conn():
     if "admin" not in g:
-        g.admin = psycopg.connect(ADMIN_DSN)
+        g.admin = psycopg.connect(DEMO_DSN if use_demo() else ADMIN_DSN)
+        # Persona names are data, not code: loaded per request so the demo's
+        # generated people resolve without ever entering queries.py.
+        with g.admin.cursor() as cur:
+            queries.load_account_names(cur)
     return g.admin
+
+
+# Registered here, not beside the other globals near the top: both close over
+# helpers defined just above, and hoisting them crashed the app at import.
+app.jinja_env.globals["use_demo"] = use_demo
+app.jinja_env.globals["demo_available"] = lambda: bool(DEMO_DSN)
 
 
 @app.teardown_appcontext
@@ -74,6 +97,13 @@ def login():
             return redirect(request.args.get("next") or url_for("dashboard"))
         error = "Wrong password"
     return render_template("login.html", error=error)
+
+
+@app.route("/corpus/<name>")
+@login_required
+def set_corpus(name):
+    session["corpus"] = "demo" if name == "demo" else "live"
+    return redirect(request.referrer or url_for("dashboard"))
 
 
 @app.route("/logout")

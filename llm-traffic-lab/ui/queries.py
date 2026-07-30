@@ -46,9 +46,30 @@ USER_NAMES = {
 }
 
 
+# Names loaded from the database, refreshed once per request. Populated in the
+# demo corpus (12 generated personas) and empty against the live one, where
+# USER_NAMES below is still the answer -- so the same code path serves both and
+# no invented person is ever hardcoded into the app.
+_DB_NAMES: dict = {}
+
+
+def load_account_names(cur):
+    global _DB_NAMES
+    try:
+        cur.execute("select account_user, display_name from account_names")
+        _DB_NAMES = dict(cur.fetchall())
+    except Exception:
+        # Table absent (older deployment): fall back to the literal map rather
+        # than failing the page over a display detail.
+        cur.connection.rollback()
+        _DB_NAMES = {}
+
+
 def display_user(account_user):
     if not account_user:
         return "-"
+    if account_user in _DB_NAMES:
+        return _DB_NAMES[account_user]
     return USER_NAMES.get(account_user, account_user[:8] + "...")
 
 

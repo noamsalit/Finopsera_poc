@@ -39,11 +39,26 @@
     </nav>
     <button class="btn-theme" id="theme-toggle" type="button"
             title="Switch theme">{% block theme_label %}{% endblock %}</button>
+    {% if demo_available() %}
+      <a class="btn" style="font-size:11px;padding:4px 9px"
+         href="{{ url_for('set_corpus', name='live' if use_demo() else 'demo') }}"
+         aria-pressed="{{ 'true' if use_demo() else 'false' }}"
+         title="Switch between the captured corpus and the generated demo one">
+        {{ 'DEMO' if use_demo() else 'LIVE' }}</a>
+    {% endif %}
     <span class="note">{{ session.get('tagger','') }} ·
       <a href="{{ url_for('logout') }}">log out</a></span>
   </div>
   {% block topbar_row2 %}{% endblock %}
 </div>
+
+{% if use_demo() %}
+<div style="background:var(--warn);color:#1a1205;text-align:center;font-size:12px;
+            padding:5px 12px;font-weight:600;letter-spacing:.02em">
+  DEMO CORPUS — generated data, not captured traffic.
+  <a href="{{ url_for('set_corpus', name='live') }}" style="color:#1a1205">switch to live</a>
+</div>
+{% endif %}
 
 {% block body %}{% endblock %}
 

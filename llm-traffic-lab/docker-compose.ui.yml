@@ -19,6 +19,7 @@ services:
       # grants, not by prompt instructions.
       - UI_ADMIN_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
       - UI_READONLY_DSN=host=postgres port=5432 dbname=finops user=finops_readonly password=finops_readonly_dev connect_timeout=3
+      - UI_DEMO_DSN=host=postgres port=5432 dbname=finops_demo user=finops_admin password=finops_admin_dev connect_timeout=3
     volumes:
       - ./ingest-api/claude-cli-credentials:/root/.claude
     networks:
