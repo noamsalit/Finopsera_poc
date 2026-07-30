@@ -64,7 +64,167 @@ def upsert_tool_versions(cur, session_id: str, raw_id: int, tools: list) -> None
         )
 
 
-def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
+def _is_client_normalization_of(stored_msg, incoming_msg) -> bool:
+    """True when `incoming_msg` is the same assistant message as `stored_msg`,
+    differing only by optional tool-call parameters the client fills in with
+    their defaults when it replays history.
+
+    Why this exists: we store the assistant's message from the RESPONSE stream,
+    where the model emits only the tool parameters it actually set. The client
+    then replays that same message on the next turn with omitted optional
+    parameters filled in -- e.g. an Edit tool_use stored as
+    {file_path, old_string, new_string} comes back as
+    {file_path, old_string, new_string, replace_all: False}.
+
+    One extra key changes the hash, so the prefix match stops at the last
+    stored position and the turn is declared diverged. Worse, the log then
+    stops growing, so EVERY later turn in that session diverges too -- a
+    permanent cascade from a single filled-in default.
+
+    Only additive differences count. A changed value, a different tool, a
+    different block count or any non-tool_use change is real divergence and
+    must still be reported as such."""
+    if not isinstance(stored_msg, dict) or not isinstance(incoming_msg, dict):
+        return False
+    if stored_msg.get("role") != incoming_msg.get("role"):
+        return False
+    sb, ib = stored_msg.get("content"), incoming_msg.get("content")
+    if not isinstance(sb, list) or not isinstance(ib, list) or len(sb) != len(ib):
+        return False
+
+    saw_difference = False
+    for s, i in zip(sb, ib):
+        if s == i:
+            continue
+        if not (isinstance(s, dict) and isinstance(i, dict)):
+            return False
+        if s.get("type") != "tool_use" or i.get("type") != "tool_use":
+            return False
+        if s.get("id") != i.get("id") or s.get("name") != i.get("name"):
+            return False
+        si, ii = s.get("input"), i.get("input")
+        if not (isinstance(si, dict) and isinstance(ii, dict)):
+            return False
+        # incoming must be a strict superset with identical shared values
+        if not (set(si) <= set(ii)) or any(si[k] != ii[k] for k in si):
+            return False
+        # everything else about the block must be unchanged
+        if {k: v for k, v in s.items() if k != "input"} != {k: v for k, v in i.items() if k != "input"}:
+            return False
+        saw_difference = True
+    return saw_difference
+
+
+# Instructions Claude Code appends to a copy of the conversation when it makes
+# a side-channel call (e.g. the status line's "what is it doing right now"
+# summary). Such a call carries the same session and agent headers and the same
+# history, but with an extra instruction block glued onto the last user
+# message. If that polluted copy lands in the append-only log first, every
+# subsequent REAL turn sends the clean version, mismatches, and diverges --
+# 173 of 200 sampled unrecoverable turns had exactly this shape.
+#
+# Matching on the prose is not elegant, but it is the only signal present:
+# these requests are otherwise indistinguishable from real turns (same path,
+# same headers, and on historical records request_meta is empty). If Anthropic
+# reword it, this degrades to today's behaviour -- divergence -- rather than
+# to anything worse. Add new markers here as they are observed.
+SIDE_CHANNEL_MARKERS = (
+    # Status-line summary ("what is it doing right now").
+    "Describe your most recent action in 3-5 words",
+    # Next-message autocomplete. Same shape as the summary call: a single-block
+    # user message appended to the real conversation, second-to-last in the log,
+    # followed by the model's guess. Neither belongs in the transcript.
+    "[SUGGESTION MODE:",
+)
+
+
+def is_side_channel_call(messages: list) -> bool:
+    """True when this request is one of Claude Code's side-channel calls --
+    it resends the real conversation with an instruction appended to the last
+    user message, to get something like the status line's activity summary.
+
+    Such a call must NOT enter the append-only log at all: both halves of it
+    are wrong for the log. Its REQUEST carries an extra instruction block, and
+    its RESPONSE is a 3-5 word summary that would occupy the position where the
+    turn's real assistant message belongs. Repairing after the fact only ever
+    fixed the request half -- the summary response stayed and kept the session
+    diverged (91 of 200 sampled turns had a stored 1-block summary where the
+    real turn has thinking + tool_use + text).
+
+    Same treatment as a count_tokens call (review finding C1): it carries the
+    session and agent headers and a messages[] body, but is not a real
+    conversation turn, so it is stored inline and skipped by the dedup
+    pipeline."""
+    if not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return False
+    blocks = last.get("content")
+    if not isinstance(blocks, list) or not blocks:
+        return False
+    tail = blocks[-1]
+    if not isinstance(tail, dict) or tail.get("type") != "text":
+        return False
+    text = tail.get("text") or ""
+    return any(m in text for m in SIDE_CHANNEL_MARKERS)
+
+
+def _is_side_channel_pollution_of(stored_msg, incoming_msg) -> bool:
+    """True when `stored_msg` is `incoming_msg` plus trailing side-channel
+    instruction text blocks -- i.e. what we stored is a polluted copy and the
+    incoming clean version is the canonical one."""
+    if not isinstance(stored_msg, dict) or not isinstance(incoming_msg, dict):
+        return False
+    if stored_msg.get("role") != incoming_msg.get("role"):
+        return False
+    sb, ib = stored_msg.get("content"), incoming_msg.get("content")
+    if not isinstance(sb, list) or not isinstance(ib, list) or len(sb) <= len(ib):
+        return False
+    if any(sb[k] != ib[k] for k in range(len(ib))):
+        return False          # the shared prefix must be identical
+    extra = sb[len(ib):]
+    return all(
+        isinstance(b, dict) and b.get("type") == "text"
+        and any(m in (b.get("text") or "") for m in SIDE_CHANNEL_MARKERS)
+        for b in extra
+    )
+
+
+def _try_repair_position(cur, session_id, agent_id, position, incoming_msg, incoming_hash) -> bool:
+    """Rewrite one stored message to the client's canonical form so the session
+    stops diverging from here on.
+
+    Two benign causes are repaired, and only these two:
+      * the client filled in optional tool parameters it had omitted (additive)
+      * we stored a side-channel copy carrying an injected instruction
+        (subtractive)
+
+    In both cases the incoming version is authoritative precisely because it is
+    the one every FUTURE turn resends -- keeping ours would make the mismatch
+    recur forever. Anything else is real divergence and must not be repaired
+    away."""
+    cur.execute(
+        "select content from session_messages "
+        "where session_id=%s and coalesce(agent_id,'')=coalesce(%s,'') and position=%s",
+        (session_id, agent_id, position),
+    )
+    row = cur.fetchone()
+    if not row:
+        return False
+    stored_msg = row[0]
+    if not (_is_client_normalization_of(stored_msg, incoming_msg)
+            or _is_side_channel_pollution_of(stored_msg, incoming_msg)):
+        return False
+    cur.execute(
+        "update session_messages set content=%s, content_hash=%s "
+        "where session_id=%s and coalesce(agent_id,'')=coalesce(%s,'') and position=%s",
+        (Jsonb(incoming_msg), incoming_hash, session_id, agent_id, position),
+    )
+    return True
+
+
+def append_messages(cur, session_id: str, agent_id, raw_id: int, incoming_messages: list):
     """incoming_messages: this turn's full resent history, already
     KEEP/NICE-trimmed (see models.parse_record). Finds the longest
     prefix of `incoming_messages` that matches what's already stored
@@ -88,8 +248,15 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
     stored degraded/inline instead (see store.py) rather than
     corrupting this append-only log."""
     cur.execute(
-        "select position, content_hash from session_messages where session_id=%s order by position",
-        (session_id,),
+        # Scoped by agent, not just session. One session_id covers many
+        # independent conversations (sub-agents inherit the session header),
+        # so an unscoped read compares this agent's history against a
+        # DIFFERENT conversation's -- guaranteeing a position-0 mismatch that
+        # gets misread as "history divergence". coalesce() because NULL means
+        # main thread, and NULL = NULL is never true in SQL.
+        "select position, content_hash from session_messages "
+        "where session_id=%s and coalesce(agent_id,'') = coalesce(%s,'') order by position",
+        (session_id, agent_id),
     )
     stored = cur.fetchall()
 
@@ -97,9 +264,22 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
 
     match_len = 0
     for i in range(min(len(stored), len(incoming_hashes))):
-        if stored[i][1] != incoming_hashes[i]:
-            break
-        match_len += 1
+        if stored[i][1] == incoming_hashes[i]:
+            match_len += 1
+            continue
+        # A mismatch is not necessarily divergence. Two benign causes are
+        # repairable in place (see _try_repair_position); anything else really
+        # is a rewritten history and must stop the match here.
+        #
+        # Repair is attempted at ANY position, not just the last stored one.
+        # Side-channel pollution lands mid-history -- in the sampled data the
+        # break was typically several messages back, not at the tail -- so a
+        # tail-only repair would leave exactly the case this exists to fix.
+        if _try_repair_position(cur, session_id, agent_id, stored[i][0],
+                                incoming_messages[i], incoming_hashes[i]):
+            match_len += 1
+            continue
+        break
 
     if match_len < len(stored) and match_len < len(incoming_hashes):
         return None, True
@@ -121,11 +301,11 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
         # Do not weaken/remove the lock without revisiting this.
         cur.execute(
             """
-            insert into session_messages (session_id, position, role, content, content_hash, first_seen_raw_id)
-            values (%s, %s, %s, %s, %s, %s)
-            on conflict (session_id, position) do nothing
+            insert into session_messages (session_id, agent_id, position, role, content, content_hash, first_seen_raw_id)
+            values (%s, %s, %s, %s, %s, %s, %s)
+            on conflict (session_id, coalesce(agent_id,''), position) do nothing
             """,
-            (session_id, next_position, msg.get("role"), Jsonb(msg), incoming_hashes[i], raw_id),
+            (session_id, agent_id, next_position, msg.get("role"), Jsonb(msg), incoming_hashes[i], raw_id),
         )
         last_position = next_position
         next_position += 1
@@ -133,7 +313,7 @@ def append_messages(cur, session_id: str, raw_id: int, incoming_messages: list):
     return last_position, False
 
 
-def append_response_message(cur, session_id: str, raw_id: int, history_upto_pos, response_content: list) -> int:
+def append_response_message(cur, session_id: str, agent_id, raw_id: int, history_upto_pos, response_content: list) -> int:
     """Appends the turn's own response as the next message
     (role=assistant), using the response itself as the source of truth
     rather than waiting for a hypothetical next turn to resend it."""
@@ -142,16 +322,16 @@ def append_response_message(cur, session_id: str, raw_id: int, history_upto_pos,
     h = hashing.content_hash(msg)
     cur.execute(
         """
-        insert into session_messages (session_id, position, role, content, content_hash, first_seen_raw_id)
-        values (%s, %s, %s, %s, %s, %s)
-        on conflict (session_id, position) do nothing
+        insert into session_messages (session_id, agent_id, position, role, content, content_hash, first_seen_raw_id)
+        values (%s, %s, %s, %s, %s, %s, %s)
+        on conflict (session_id, coalesce(agent_id,''), position) do nothing
         """,
-        (session_id, position, "assistant", Jsonb(msg), h, raw_id),
+        (session_id, agent_id, position, "assistant", Jsonb(msg), h, raw_id),
     )
     return position
 
 
-def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
+def run_dedup_for_turn(conn, session_id: str, agent_id, raw_id: int, system_chunks: list,
                         tools: list, messages: list, response_content: list, log_fn) -> dict:
     """Runs the system-chunk/tool/message dedup steps for one turn.
 
@@ -196,7 +376,7 @@ def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
                 message_step_succeeded = False
                 try:
                     with conn.transaction():
-                        history_upto_pos, divergence = append_messages(cur, session_id, raw_id, messages)
+                        history_upto_pos, divergence = append_messages(cur, session_id, agent_id, raw_id, messages)
                         result["history_upto_pos"] = history_upto_pos
                         result["divergence_detected"] = divergence
                         message_step_succeeded = True
@@ -207,7 +387,8 @@ def run_dedup_for_turn(conn, session_id: str, raw_id: int, system_chunks: list,
                     try:
                         with conn.transaction():
                             result["response_msg_pos"] = append_response_message(
-                                cur, session_id, raw_id, result["history_upto_pos"], response_content)
+                                cur, session_id, agent_id, raw_id,
+                                result["history_upto_pos"], response_content)
                     except Exception as exc:
                         log_fn("ERROR", f"response append failed for raw_id={raw_id}: {exc}")
     except Exception as exc:

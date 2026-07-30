@@ -92,6 +92,15 @@ def record_meta(rec: dict) -> dict:
     )
     return {
         "session_id": header_get(req_headers, "x-claude-code-session-id"),
+        # One session_id covers MANY independent conversations: Claude Code's
+        # sub-agents run in the same CLI process and inherit the session
+        # header (one real session had 54 distinct agents). NULL here means
+        # the main thread -- a real value, not a missing one; main-thread
+        # turns are 57% of billable spend. Without this, every sub-agent's
+        # history mismatches the main thread's at position 0, gets read as
+        # "history divergence", and is dumped inline where the orchestrator
+        # never looks.
+        "agent_id": header_get(req_headers, "x-claude-code-agent-id"),
         "request_id": request_id,
         "account_user": header_get(resp_headers, "anthropic-organization-id"),
         "path": req.get("path"),
@@ -129,13 +138,13 @@ def insert_raw_shell(cur, meta: dict, request_meta: dict, response_meta: dict) -
     cur.execute(
         """
         insert into raw_data
-          (dedupe_key, account_user, session_id, captured_at, request_id, path,
+          (dedupe_key, account_user, session_id, agent_id, captured_at, request_id, path,
            request_meta, response_meta)
-        values (%s, %s, %s, %s, %s, %s, %s, %s)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (dedupe_key) do update set ingested_at = raw_data.ingested_at
         returning id, (xmax = 0) as inserted
         """,
-        (meta["dedupe_key"], meta["account_user"], meta["session_id"],
+        (meta["dedupe_key"], meta["account_user"], meta["session_id"], meta["agent_id"],
          meta["captured_at"], meta["request_id"], meta["path"],
          Jsonb(request_meta), Jsonb(response_meta)),
     )
@@ -149,13 +158,22 @@ def is_dedup_complete(cur, raw_id: int) -> bool:
     return bool(row and row[0])
 
 
-def finalize_dedup(cur, raw_id: int, session_id: Optional[str], history_upto_pos, response_msg_pos,
-                    ts, model: Optional[str], stop_reason: Optional[str], message_id: Optional[str],
-                    usage: dict) -> None:
+def finalize_dedup(cur, raw_id: int, history_upto_pos, response_msg_pos) -> None:
+    """Marks this record's dedup work done. Runs for EVERY ingested record,
+    including non-message telemetry -- which is exactly why the
+    token_counters insert no longer lives here (see insert_token_counters)."""
     cur.execute(
         "update raw_data set history_upto_pos=%s, response_msg_pos=%s, dedup_complete=true where id=%s",
         (history_upto_pos, response_msg_pos, raw_id),
     )
+
+
+def insert_token_counters(cur, raw_id: int, session_id: Optional[str],
+                           agent_id: Optional[str], ts,
+                           model: Optional[str], stop_reason: Optional[str],
+                           message_id: Optional[str], usage: dict) -> None:
+    """One row per real conversation turn. Caller MUST gate this on
+    is_message_call() -- see the call site in ingest()."""
     turn_index = None
     if session_id:
         cur.execute("select turn_count from sessions where session_id=%s", (session_id,))
@@ -164,12 +182,12 @@ def finalize_dedup(cur, raw_id: int, session_id: Optional[str], history_upto_pos
     cur.execute(
         """
         insert into token_counters
-          (raw_id, session_id, turn_index, ts, model, stop_reason, message_id,
+          (raw_id, session_id, agent_id, turn_index, ts, model, stop_reason, message_id,
            input_tokens, output_tokens, thinking_tokens, cache_read_tokens, cache_creation_tokens)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (raw_id) do nothing
         """,
-        (raw_id, session_id, turn_index, ts, model, stop_reason, message_id,
+        (raw_id, session_id, agent_id, turn_index, ts, model, stop_reason, message_id,
          usage.get("input_tokens", 0), usage.get("output_tokens", 0),
          usage.get("thinking_tokens", 0), usage.get("cache_read_input_tokens", 0),
          usage.get("cache_creation_input_tokens", 0)),
@@ -226,15 +244,69 @@ def log_event(level: str, source: str, event: str, message: str = "",
                          "%s/%s/%s %s", exc, level, source, event, message)
 
 
+def strip_nuls(value):
+    """Remove NUL (\\u0000) characters from every string in a captured record.
+
+    Postgres `text`/`jsonb` cannot represent \\u0000 -- it rejects the whole
+    statement with `unsupported Unicode escape sequence: \\u0000 cannot be
+    converted to text`. Real captured traffic contains them: a Read of a
+    binary file lands verbatim in a tool_result, and one such turn poisons
+    every write for that record.
+
+    This is not cosmetic. Without it the turn's shell row is already
+    committed while dedup then fails, so raw_data.data stays NULL and the
+    content is stored NOWHERE -- and because dedup_complete is also still
+    false, every redelivery re-enters the same block and fails identically.
+    35 of 99 message turns were lost this way in a single day before this
+    fix, silently: /ingest returned 500 and the row looked merely
+    'incomplete'.
+
+    Applied to the raw record at the very top of ingest(), which is the one
+    choke point every downstream write flows through (parse_record,
+    reconstruct_response, and all the Jsonb() writes read from `rec`).
+    Strings without a NUL are returned unchanged, so the common path only
+    pays the walk, not a copy.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {k: strip_nuls(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_nuls(v) for v in value]
+    return value
+
+
 def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
     """Insert one captured record: sessions + raw_data shell + the dedup
     tables + token_counters. Never lets a shape/schema problem drop the
     turn -- see docs/superpowers/specs/2026-07-19-raw-data-dedup-design.md
     ("a turn always gets a row, full stop"). Raises only on a real DB
     connectivity failure, after one reconnect attempt, same as before."""
+    rec = strip_nuls(rec)
     meta = record_meta(rec)
 
+    # Non-message traffic (Claude Desktop telemetry: usage polling, event
+    # logging, plugin/skill lists) is parsed by the same code path as a real
+    # turn, so it reports every /v1/messages field as "missing" -- model,
+    # input_tokens, output_tokens, cache_read, cache_creation. Those fields
+    # were never supposed to be there.
+    #
+    # Logged at the original severity this produced 20k ERROR rows: ~61% of the
+    # logs table, growing without bound, and it buried the failures that
+    # mattered -- three genuine production bugs hid in that noise.
+    #
+    # These rows are dropped rather than merely downgraded. log_event has no
+    # level filter, so a DEBUG row costs exactly as much table growth as an
+    # ERROR one; downgrading would fix how it reads while leaving the volume
+    # problem untouched. Their information content is zero: telemetry having no
+    # `model`/`usage` is true by construction, every time, for every such
+    # record. The same issue on a real turn keeps its original severity,
+    # because there it IS a defect.
+    _is_real_turn = is_message_call(meta["path"], meta["status"])
+
     def _log(severity: str, message: str) -> None:
+        if not _is_real_turn:
+            return
         log_event(severity, "ingest_api", "parse_issue", message,
                   session_id=meta["session_id"], dsn=dsn)
 
@@ -273,9 +345,19 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     log_event(severity, "ingest_api", "dedup_issue", message,
                               session_id=meta["session_id"], raw_id=raw_id, dsn=dsn)
 
-                if meta["session_id"] and is_message_call(meta["path"], meta["status"]):
+                # A side-channel call is excluded here for the same reason a
+                # count_tokens call is (review finding C1): it carries the
+                # session/agent headers and a full messages[] history, but is
+                # not a real conversation turn. Letting it through corrupts the
+                # log from both ends -- an extra instruction block on the
+                # request, and a 3-5 word summary response occupying the
+                # position the real assistant message belongs at. It still gets
+                # a raw_data row and token counters; it just does not define
+                # the conversation.
+                if (meta["session_id"] and is_message_call(meta["path"], meta["status"])
+                        and not dedup.is_side_channel_call(parsed["messages"])):
                     dedup_result = dedup.run_dedup_for_turn(
-                        conn, meta["session_id"], raw_id,
+                        conn, meta["session_id"], meta["agent_id"], raw_id,
                         parsed["system_chunks"], parsed["tools"], parsed["messages"],
                         trimmed_response_content,
                         log_fn=_dedup_log,
@@ -352,14 +434,34 @@ def ingest(rec: dict, dsn: str = DEFAULT_DSN) -> dict:
                     # already_complete=True at the top of ingest() and
                     # skips this whole block, so a normally-completing
                     # turn still only bumps once, exactly as before.
+                    # bump_turn_count must run BEFORE insert_token_counters:
+                    # the latter reads sessions.turn_count to derive
+                    # turn_index, so it needs the post-bump value.
                     if is_message_call(meta["path"], meta["status"]):
                         bump_turn_count(cur, meta["session_id"])
+                        # Gated on is_message_call for the same reason the
+                        # bump above is: a token_counters row is only
+                        # meaningful for a real conversation turn. This was
+                        # previously done unconditionally inside
+                        # finalize_dedup, which runs for EVERY ingested
+                        # record (its job is marking dedup_complete) -- so
+                        # every Claude Desktop telemetry ping
+                        # (/api/event_logging/v2/batch, usage polling,
+                        # plugin lists) wrote an all-zero, model-less,
+                        # session-less counter row. That accumulated to 4156
+                        # junk rows -- 89% of the table -- silently skewing
+                        # any per-turn aggregate that didn't know to filter
+                        # `model is not null`.
+                        insert_token_counters(
+                            cur, raw_id, meta["session_id"], meta["agent_id"],
+                            meta["captured_at"],
+                            parsed["request_meta"].get("model"),
+                            reconstructed.get("stop_reason"), reconstructed.get("id"),
+                            usage,
+                        )
                     finalize_dedup(
-                        cur, raw_id, meta["session_id"],
+                        cur, raw_id,
                         dedup_result["history_upto_pos"], dedup_result["response_msg_pos"],
-                        meta["captured_at"], parsed["request_meta"].get("model"),
-                        reconstructed.get("stop_reason"), reconstructed.get("id"),
-                        usage,
                     )
                 conn.commit()
 

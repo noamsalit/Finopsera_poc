@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% set active = 'tag' %}
+{% block title %}Tag {{ d.session_id[:8] }} · Finops{% endblock %}
+{% block body %}
+<div style="margin-bottom:1rem">
+  <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em">Session</div>
+  <div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap">
+    <!-- Full id, monospace, selectable: this is the value you paste into a
+         psql query or quote in a bug report, so a truncated form is useless. -->
+    <code id="sid" style="font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+        background:var(--surface-1);border:1px solid var(--border);
+        border-radius:6px;padding:.25rem .5rem;user-select:all">{{ d.session_id }}</code>
+    <button type="button" id="copysid" style="font-size:12px;padding:.25rem .55rem">copy</button>
+    <span class="muted" style="font-size:12.5px">{{ d.user_name }}</span>
+  </div>
+</div>
+<script>
+  document.getElementById('copysid').onclick = async () => {
+    const btn = document.getElementById('copysid');
+    try {
+      await navigator.clipboard.writeText(document.getElementById('sid').textContent);
+      btn.textContent = 'copied';
+    } catch (e) {
+      // clipboard API needs a secure context; over an SSH tunnel this is plain
+      // http://localhost, where Chrome allows it but other browsers may not.
+      // Select the text instead so ctrl-C still works.
+      const r = document.createRange();
+      r.selectNodeContents(document.getElementById('sid'));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(r);
+      btn.textContent = 'select+copy';
+    }
+    setTimeout(() => { btn.textContent = 'copy'; }, 1500);
+  };
+</script>
+
+<div class="tiles">
+  <div class="tile"><div class="v">{{ d.turns }}</div><div class="l">Turns</div></div>
+  <div class="tile"><div class="v">${{ '%.2f'|format(d.tokens.total_cost) }}</div><div class="l">Est. cost</div></div>
+  <div class="tile"><div class="v">{{ d.tokens.total_tokens|n }}</div><div class="l">Total tokens</div></div>
+  <div class="tile"><div class="v" style="font-size:15px">{{ d.started.strftime('%Y-%m-%d %H:%M') if d.started else '—' }}</div><div class="l">Started</div></div>
+</div>
+
+<div class="card">
+  <h2>Token &amp; cost breakdown</h2>
+  <!-- Tokens and cost deliberately sit side by side. The four components bill at
+       very different rates, so the largest token count is usually not the
+       largest line on the bill -- showing only one of the two columns is what
+       made the old "Billable" figure misleading. The bar encodes share of COST,
+       since that is the question the page is asked. -->
+  <div class="sub">Rates differ per component: output bills at the model's output
+    rate, cache reads at 0.10x its input rate, cache writes at 1.25x. So tokens
+    and cost do not track each other.</div>
+  <div class="scroll"><table>
+    <thead><tr>
+      <th></th><th class="num">Tokens</th><th class="num">Cost</th>
+      <th style="width:30%">Share of cost</th><th class="num">%</th>
+    </tr></thead>
+    <tbody>
+    {% for r in d.tokens.rows %}
+      <tr>
+        <td>{{ r.name }}<div class="muted" style="font-size:11.5px">{{ r.note }}</div></td>
+        <td class="num">{{ r.tokens|n }}</td>
+        <td class="num">${{ '%.2f'|format(r.cost) }}</td>
+        <td>
+          <div style="background:var(--surface-0);border:1px solid var(--border);
+                      border-radius:4px;height:12px;overflow:hidden">
+            <div style="width:{{ r.cost_pct }}%;height:100%;background:var(--series-1);
+                        border-radius:4px"></div>
+          </div>
+        </td>
+        <td class="num">{{ r.cost_pct }}%</td>
+      </tr>
+    {% endfor %}
+      <tr>
+        <td style="font-weight:620">Total</td>
+        <td class="num" style="font-weight:620">{{ d.tokens.total_tokens|n }}</td>
+        <td class="num" style="font-weight:620">${{ '%.2f'|format(d.tokens.total_cost) }}</td>
+        <td></td><td></td>
+      </tr>
+    </tbody>
+  </table></div>
+</div>
+
+<div class="card">
+  <h2>Tag this session</h2>
+  <div class="sub">Saved against your name ({{ session.get('tagger','anon') }}). Re-saving updates your own tag.</div>
+  <form method="post">
+    <label class="muted" style="display:block;margin-bottom:.3rem">Activity bucket</label>
+    <div style="display:flex;flex-wrap:wrap;gap:.9rem;margin-bottom:1rem">
+      {% for b in buckets %}
+      <label style="display:inline-flex;align-items:center;gap:.35rem">
+        <input type="radio" name="bucket" value="{{ b }}"> {{ b.replace('_',' ') }}
+      </label>
+      {% endfor %}
+    </div>
+    <label class="muted" style="display:block;margin-bottom:.3rem">Task / ticket ID</label>
+    <input name="task_id" placeholder="e.g. PROJ-482 (free text for now)" style="width:280px">
+    <label class="muted" style="display:block;margin:.8rem 0 .3rem">Notes</label>
+    <textarea name="notes" rows="2" style="width:100%"></textarea>
+    <div style="margin-top:.9rem"><button class="primary" type="submit">Save tag</button></div>
+  </form>
+  {% if d.tags %}
+  <div style="margin-top:1.2rem">
+    <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.4rem">Existing tags</div>
+    <table><thead><tr><th>Tagger</th><th>Bucket</th><th>Task</th><th>Notes</th></tr></thead><tbody>
+      {% for t in d.tags %}<tr><td>{{ t.tagged_by }}</td><td>{{ t.bucket or '—' }}</td>
+      <td>{{ t.task_id or '—' }}</td><td class="muted">{{ t.notes or '—' }}</td></tr>{% endfor %}
+    </tbody></table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>Conversation
+    <span class="badge">{{ d.messages|length }} message{{ 's' if d.messages|length != 1 }}</span>
+  </h2>
+  <div class="sub">The full main-thread conversation between the user and the
+    assistant. System messages are excluded — they are injected metadata, not
+    part of what was said. Turn-level tagging is not built yet; the per-turn
+    control below is a placeholder.</div>
+  {% if d.missing_turns %}
+  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
+    ⚠ {{ d.missing_turns }} turn{{ 's' if d.missing_turns != 1 }} from this session
+    could not be reconstructed into the conversation log, so the transcript below
+    is incomplete. Their content was captured and their tokens are counted — they
+    just cannot be placed in order. If what you can read is not enough to judge
+    the session, skip it rather than guessing.
+  </div>
+  {% endif %}
+  {% if d.hidden_msgs %}
+  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
+    {{ d.hidden_msgs }} message{{ 's' if d.hidden_msgs != 1 }} from
+    {{ d.hidden_agents }} sub-agent{{ 's' if d.hidden_agents != 1 }} are not shown.
+    They run inside this session but are separate conversations, so mixing them
+    in would read as one jumbled transcript. Their tokens are still included in
+    the totals above.
+  </div>
+  {% endif %}
+  {% if not d.messages %}
+    <p class="muted">No stored messages for this session. It predates the dedup cutover
+      (2026-07-20) or hit the inline-fallback path, so its content lives in <code>raw_data</code> only.</p>
+  {% endif %}
+  {% for m in d.messages %}
+  <div style="border-top:1px solid var(--border);padding:.7rem 0">
+    <div style="display:flex;align-items:center;gap:.6rem;margin-bottom:.3rem">
+      <span class="badge">{{ m.role }}</span>
+      <span class="muted" style="font-size:12px">#{{ m.position }}</span>
+      <button disabled title="Turn-level tagging not built yet" style="margin-left:auto;opacity:.45;cursor:not-allowed">tag turn</button>
+    </div>
+    <div style="white-space:pre-wrap;font-size:13px;color:var(--text-secondary);max-height:200px;overflow:auto">{{ m.text or '(no text blocks)' }}</div>
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}

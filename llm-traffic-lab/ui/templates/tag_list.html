@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% set active = 'tag' %}
+{% block title %}Tagging · Finops{% endblock %}
+{% block body %}
+<div class="card">
+  <h2>Ground-truth tagging</h2>
+  <div class="sub">Untagged sessions first. Multiple taggers can tag the same
+    session — that disagreement is the signal, so don't skip one because someone
+    else already did it.</div>
+  <div class="scroll">
+  <table>
+    <thead><tr><th>Session</th><th>User</th><th>Started</th><th class="num">Turns</th><th>Status</th></tr></thead>
+    <tbody>
+    {% for s in sessions %}
+      <tr>
+        <td><a href="{{ url_for('tag_detail', session_id=s.session_id) }}">{{ s.session_id[:8] }}…</a></td>
+        <td class="muted">{{ s.user_name }}</td>
+        <td class="muted">{{ s.started.strftime('%Y-%m-%d %H:%M') if s.started else '—' }}</td>
+        <td class="num">{{ s.turns or 0 }}</td>
+        <td>{% if s.is_tagged %}<span class="badge">tagged</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</div>
+{% endblock %}

@@ -71,6 +71,13 @@ def test_parse_invokes_cli_and_returns_parsed_output():
     called_args = run.call_args.args[0]
     assert called_args[:2] == ["claude", "-p"]
     assert "--model" in called_args and "claude-opus-4-8" in called_args
+    # The prompt must go on STDIN, never argv: as an argument it raises
+    # `[Errno 7] Argument list too long` once it exceeds ARG_MAX (~128KB),
+    # which a single turn's conversation text routinely does -- 22% of turns
+    # in a backfill over real historical data. Assert both halves, since
+    # passing it in BOTH places would still blow up.
+    assert "classify this" in run.call_args.kwargs["input"]
+    assert not any("classify this" in a for a in called_args)
 
 
 def test_messages_property_returns_self():

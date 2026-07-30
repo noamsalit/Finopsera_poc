@@ -228,9 +228,12 @@ def test_ingest_stores_content_inline_when_session_id_missing(dsn):
         assert data is not None
         assert data["messages"][0]["content"] == [{"type": "text", "text": "orphan turn"}]
         assert data["response_content"] == [{"type": "text", "text": "ok"}]
-        # finalize_dedup always writes a token_counters row (raw_id FK,
-        # no cascade in 001_schema.sql) regardless of session_id, and this
-        # row's session_id is NULL so the standard _cleanup(dsn) fixture
+        # insert_token_counters still writes a row here (raw_id FK, no
+        # cascade in 001_schema.sql): it's gated on is_message_call, not on
+        # session_id, and this IS a real /v1/messages turn -- it just has no
+        # session header. A token-consuming turn is worth counting even when
+        # it can't be attributed to a session. This row's session_id is NULL
+        # so the standard _cleanup(dsn) fixture
         # (keyed on session_id=SESSION) never touches it -- delete the
         # referencing rows before the raw_data row itself, or this raises
         # a foreign-key violation instead of cleaning up.
@@ -265,7 +268,7 @@ def test_redelivery_after_partial_completion_repairs_rather_than_diverges(dsn):
     import dedup as dedup_module
     with psycopg.connect(dsn) as conn:
         dedup_result = dedup_module.run_dedup_for_turn(
-            conn, SESSION, raw_id,
+            conn, SESSION, None, raw_id,   # None agent_id = main thread
             system_chunks=[{"type": "text", "text": "instructions"}],
             tools=[{"name": "Bash", "description": "runs bash"}],
             messages=[{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
@@ -589,6 +592,27 @@ def test_count_tokens_call_bypasses_dedup_and_does_not_phantom_append(dsn):
         cur.execute("select turn_count from sessions where session_id=%s", (SESSION,))
         assert cur.fetchone()[0] == 2  # FIRST_TURN + SECOND_TURN only, not the count_tokens call
 
+        # ...and neither does token_counters. finalize_dedup runs for EVERY
+        # ingested record (it marks dedup_complete), and it used to do the
+        # token_counters insert unconditionally too -- so every non-message
+        # record wrote an all-zero, model-less counter row. In production
+        # that reached 4156 junk rows, 89% of the table, quietly skewing any
+        # aggregate that didn't filter `model is not null`. The insert now
+        # lives in insert_token_counters, gated on is_message_call.
+        cur.execute(
+            "select count(*) from token_counters tc join raw_data r on r.id = tc.raw_id "
+            "where r.dedupe_key = %s",
+            ("req_TEST_COUNT_TOKENS",),
+        )
+        assert cur.fetchone()[0] == 0
+
+        # the two real turns still get theirs -- the gate must not over-reach
+        cur.execute(
+            "select count(*) from token_counters tc join raw_data r on r.id = tc.raw_id "
+            "where r.dedupe_key in ('req_TEST_FIRST', 'req_TEST_SECOND')"
+        )
+        assert cur.fetchone()[0] == 2
+
 
 def test_isolated_message_append_failure_falls_back_to_inline_not_silently_lost(dsn, monkeypatch):
     # Review finding I3: dedup.append_messages can raise internally --
@@ -725,3 +749,265 @@ def test_ingest_does_not_enqueue_for_non_message_call(dsn):
     _drain_queue()
     store.ingest(non_message_rec, dsn)
     assert _drain_queue() == []
+
+
+def test_nul_bytes_in_captured_content_do_not_lose_the_turn(dsn):
+    """Real traffic contains \\u0000 -- a Read of a binary file lands verbatim
+    in a tool_result. Postgres cannot store it in text/jsonb, and before
+    strip_nuls that rejected the whole write: the shell row was already
+    committed, dedup then failed, so raw_data.data stayed NULL and the content
+    was stored nowhere. dedup_complete stayed false too, so every redelivery
+    failed identically -- a permanent loss, not a retryable one. 35 of 99
+    message turns were lost this way in a single day."""
+    import copy
+    rec = copy.deepcopy(FIRST_TURN)
+    rec["response"]["headers"]["request-id"] = "req_TEST_NUL"
+    rec["request"]["body"]["messages"][0]["content"] = "before\x00after"
+
+    result = store.ingest(rec, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select dedup_complete from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is True, "turn must complete, not fail on the NUL"
+        cur.execute(
+            "select content::text from session_messages where first_seen_raw_id=%s order by position",
+            (result["raw_id"],))
+        stored = " ".join(r[0] for r in cur.fetchall())
+    assert "beforeafter" in stored   # NUL stripped, surrounding text kept
+    assert "\\u0000" not in stored
+
+
+def test_sub_agent_history_does_not_collide_with_main_thread(dsn):
+    """One x-claude-code-session-id covers MANY independent conversations:
+    sub-agents run in the same CLI process and inherit the session header
+    (one real session had 54 distinct agents). Before agent_id scoping,
+    session_messages was keyed on (session_id, position) alone, so the main
+    thread claimed the positions and every sub-agent turn mismatched at
+    position 0 -- misread as "history divergence" and dumped to the inline
+    fallback, where the orchestrator never looks. That was the bulk of the
+    ~75% analysis gap."""
+    import copy
+    store.ingest(FIRST_TURN, dsn)   # main thread, no agent header
+
+    sub = copy.deepcopy(FIRST_TURN)
+    sub["request"]["headers"]["x-claude-code-agent-id"] = "agent_TEST_1"
+    sub["response"]["headers"]["request-id"] = "req_TEST_SUBAGENT"
+    # A genuinely different conversation -- shares nothing with the main thread.
+    sub["request"]["body"]["messages"] = [
+        {"role": "user", "content": "Perform a web search for the query: X"}]
+    sub["response"]["body"]["content"] = [{"type": "text", "text": "search done"}]
+
+    result = store.ingest(sub, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        # The sub-agent turn must be dedup'd normally, NOT dumped inline.
+        cur.execute("select data, dedup_complete, agent_id from raw_data where id=%s",
+                    (result["raw_id"],))
+        data, complete, agent_id = cur.fetchone()
+        assert agent_id == "agent_TEST_1"
+        assert complete is True
+        assert data is None, "sub-agent turn must not fall back to inline storage"
+
+        # Each conversation keeps its own position sequence from 0.
+        cur.execute(
+            "select coalesce(agent_id,'main'), array_agg(position order by position) "
+            "from session_messages where session_id=%s group by 1 order by 1",
+            (SESSION,))
+        by_agent = dict(cur.fetchall())
+    assert by_agent["agent_TEST_1"] == [0, 1]
+    assert by_agent["main"] == [0, 1]
+
+
+def test_client_filled_tool_defaults_repair_instead_of_diverging(dsn):
+    """We store the assistant message from the RESPONSE stream, where the model
+    emits only the tool parameters it set. The client replays that same message
+    with omitted optional parameters filled in (e.g. replace_all: False). One
+    extra key changes the hash, so the prefix match stopped at the last stored
+    position and the turn diverged -- and because the log then stopped growing,
+    every later turn in that session diverged too. A permanent cascade from a
+    single filled-in default. The stored row is now rewritten to the client's
+    canonical form, which is what all future turns will resend."""
+    import copy
+    first = copy.deepcopy(FIRST_TURN)
+    first["response"]["body"]["content"] = [
+        {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+         "input": {"file_path": "a.py", "old_string": "x", "new_string": "y"}},
+    ]
+    store.ingest(first, dsn)
+
+    second = copy.deepcopy(SECOND_TURN)
+    second["request"]["body"]["messages"] = [
+        {"role": "user", "content": "hello"},
+        # the client's replay -- same tool call, plus the default it filled in
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+             "input": {"file_path": "a.py", "old_string": "x", "new_string": "y",
+                       "replace_all": False}}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(second, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data, response_msg_pos from raw_data where id=%s", (result["raw_id"],))
+        data, response_msg_pos = cur.fetchone()
+        assert data is None, "must append cleanly, not fall back to inline"
+        assert response_msg_pos == 3
+        # the stored message was rewritten to the client's canonical form
+        cur.execute("select content from session_messages where session_id=%s and position=1",
+                    (SESSION,))
+        stored = cur.fetchone()[0]
+        assert stored["content"][0]["input"]["replace_all"] is False
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 4      # no duplicate, no phantom row
+
+
+def test_a_genuinely_changed_tool_input_still_diverges(dsn):
+    """The repair above must not swallow real divergence: a CHANGED value is
+    not a filled-in default."""
+    import copy
+    first = copy.deepcopy(FIRST_TURN)
+    first["response"]["body"]["content"] = [
+        {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+         "input": {"file_path": "a.py", "old_string": "x"}},
+    ]
+    store.ingest(first, dsn)
+
+    second = copy.deepcopy(SECOND_TURN)
+    second["request"]["body"]["messages"] = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Edit",
+             "input": {"file_path": "COMPLETELY-DIFFERENT.py", "old_string": "x"}}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(second, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is not None, "real divergence must still go inline"
+
+
+def test_parse_issues_on_non_message_traffic_are_not_errors(dsn):
+    """Claude Desktop telemetry (usage polling, event logging, plugin lists)
+    goes through the same parser as a real turn, so it reports every
+    /v1/messages field as missing -- fields it was never supposed to have.
+    At ERROR that produced 16.8k rows: ~61% of the logs table, unbounded, and
+    it buried three genuine production bugs found the same day. Expected
+    absences on non-message traffic are DEBUG; the same issue on a real turn
+    keeps its severity, because there it is a defect."""
+    telemetry = {
+        "ts": 1782980099.0,
+        "request": {"method": "POST", "host": "api.anthropic.com",
+                     "path": "/api/event_logging/v2/batch",
+                     "headers": {"x-claude-code-session-id": SESSION}, "body": {}},
+        "response": {"status": 200, "headers": {"request-id": "req_TEST_TELEMETRY"},
+                      "is_stream": False, "body": {"ok": True}},
+    }
+    store.ingest(telemetry, dsn)
+    store.ingest(FIRST_TURN, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            "select count(*) from logs where session_id=%s and event='parse_issue' "
+            "and level in ('ERROR','WARNING')", (SESSION,))
+        noisy = cur.fetchone()[0]
+        cur.execute(
+            "select count(*) from logs where session_id=%s and event='parse_issue'",
+            (SESSION,))
+        total = cur.fetchone()[0]
+    assert total == 0, "telemetry parse issues must not be written at all"
+    assert noisy == 0
+
+
+SIDE_CHANNEL_INSTR = ("Describe your most recent action in 3-5 words using present "
+                       "tense (-ing). Name the file or function, not the tool.")
+
+
+def test_side_channel_polluted_history_is_repaired_not_diverged(dsn):
+    """Claude Code makes side-channel calls (e.g. the status-line summary) that
+    resend the SAME conversation with an instruction glued onto the last user
+    message. That polluted copy lands in the append-only log first; every later
+    real turn sends the clean version, mismatches mid-history, and diverges.
+    173 of 200 sampled unrecoverable turns had exactly this shape."""
+    import copy
+    side = copy.deepcopy(FIRST_TURN)
+    side["response"]["headers"]["request-id"] = "req_TEST_SIDECHANNEL"
+    side["request"]["body"]["messages"] = [
+        {"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "text", "text": SIDE_CHANNEL_INSTR}]},
+    ]
+    store.ingest(side, dsn)
+
+    real = copy.deepcopy(SECOND_TURN)
+    real["request"]["body"]["messages"] = [
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},   # clean
+        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(real, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is None, "must append cleanly, not fall back to inline"
+        cur.execute("select content from session_messages where session_id=%s and position=0",
+                    (SESSION,))
+        stored = cur.fetchone()[0]
+    texts = [b.get("text") for b in stored["content"]]
+    assert texts == ["hello"], f"injected instruction should be gone, got {texts}"
+
+
+def test_a_real_extra_user_message_block_still_diverges(dsn):
+    """The repair must not swallow a genuine difference: extra text that is NOT
+    a known side-channel instruction is real divergence."""
+    import copy
+    first = copy.deepcopy(FIRST_TURN)
+    first["request"]["body"]["messages"] = [
+        {"role": "user", "content": [
+            {"type": "text", "text": "hello"},
+            {"type": "text", "text": "and something the user really typed"}]},
+    ]
+    store.ingest(first, dsn)
+
+    second = copy.deepcopy(SECOND_TURN)
+    second["request"]["body"]["messages"] = [
+        {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+        {"role": "user", "content": "again"},
+    ]
+    result = store.ingest(second, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data from raw_data where id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] is not None, "real divergence must still go inline"
+
+
+def test_side_channel_call_never_enters_the_log(dsn):
+    """The durable fix: a side-channel call is kept out of session_messages
+    entirely, like a count_tokens call. Repairing after the fact only fixed the
+    request half -- its 3-5 word summary RESPONSE still occupied the position
+    the real assistant message belongs at, which kept the session diverged."""
+    import copy
+    store.ingest(FIRST_TURN, dsn)
+
+    side = copy.deepcopy(SECOND_TURN)
+    side["response"]["headers"]["request-id"] = "req_TEST_SC_EXCLUDED"
+    side["request"]["body"]["messages"] = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "text", "text": "hi there"}]},
+        {"role": "user", "content": [{"type": "text", "text": SIDE_CHANNEL_INSTR}]},
+    ]
+    side["response"]["body"]["content"] = [{"type": "text", "text": "Editing analysis.py"}]
+    result = store.ingest(side, dsn)
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute("select data, response_msg_pos from raw_data where id=%s", (result["raw_id"],))
+        data, pos = cur.fetchone()
+        assert data is not None, "side-channel call must be stored inline"
+        assert pos is None, "it must not claim a session_messages position"
+        # the log still holds only the real turn's two messages
+        cur.execute("select count(*) from session_messages where session_id=%s", (SESSION,))
+        assert cur.fetchone()[0] == 2
+        # ...but it is still counted for tokens
+        cur.execute("select count(*) from token_counters where raw_id=%s", (result["raw_id"],))
+        assert cur.fetchone()[0] == 1, "a side-channel call still consumes tokens"

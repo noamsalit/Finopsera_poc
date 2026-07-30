@@ -1,0 +1,32 @@
+# docker-compose.ui.yml -- Finops UI.
+# See docs/superpowers/specs/2026-07-28-finops-ui-design.md.
+services:
+  finops-ui:
+    build:
+      context: .
+      dockerfile: ui/Dockerfile
+    ports:
+      # 127.0.0.1 ONLY. Port 8091 is deliberately NOT opened in the Hetzner
+      # firewall -- access is via `ssh -N -L 8091:localhost:8091 root@<vm>`.
+      # This adds zero internet-facing attack surface and puts SSH key auth
+      # in front of the shared password rather than relying on it alone.
+      - "127.0.0.1:8091:8091"
+    env_file:
+      - .env
+    environment:
+      # Two DSNs, deliberately separate. The chat page's generated SQL runs on
+      # the readonly one, so it cannot mutate anything -- enforced by Postgres
+      # grants, not by prompt instructions.
+      - UI_ADMIN_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
+      - UI_READONLY_DSN=host=postgres port=5432 dbname=finops user=finops_readonly password=finops_readonly_dev connect_timeout=3
+    volumes:
+      - ./ingest-api/claude-cli-credentials:/root/.claude
+    networks:
+      - finops-net
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+networks:
+  finops-net:
+    external: true
