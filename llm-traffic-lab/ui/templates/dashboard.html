@@ -41,7 +41,8 @@
     {% for f in [
         {'value': budget.budget|money,    'label': 'Monthly budget', 'align': 'left'},
         {'value': budget.total|money,     'label': 'Spent',          'align': 'center'},
-        {'value': budget.remaining|money, 'label': 'Left',           'align': 'center'},
+        {'value': (budget.remaining if budget.remaining >= 0 else -budget.remaining)|money,
+         'label': 'Left' if budget.remaining >= 0 else 'Over budget', 'align': 'center'},
         {'value': budget.pct_used|pct,    'label': 'Budget used',    'align': 'right'}] %}
       <div style="text-align:{{ f.align }}">
         <div data-metal="green" style="font-family:var(--font-heading);font-size:52px;
