@@ -1,155 +1,225 @@
 {% extends "base.html" %}
 {% set active = 'tag' %}
-{% block title %}Tag {{ d.session_id[:8] }} · Finops{% endblock %}
-{% block body %}
-<div style="margin-bottom:1rem">
-  <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em">Session</div>
-  <div style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap">
-    <!-- Full id, monospace, selectable: this is the value you paste into a
-         psql query or quote in a bug report, so a truncated form is useless. -->
-    <code id="sid" style="font-size:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
-        background:var(--surface-1);border:1px solid var(--border);
-        border-radius:6px;padding:.25rem .5rem;user-select:all">{{ d.session_id }}</code>
-    <button type="button" id="copysid" style="font-size:12px;padding:.25rem .55rem">copy</button>
-    <span class="muted" style="font-size:12.5px">{{ d.user_name }}</span>
+{% block title %}Tagging · FinopsEra Hub{% endblock %}
+
+{% block topbar_row2 %}
+<div class="topbar-row-2">
+  <span class="kicker">Queue</span>
+  <div class="track" style="height:8px;width:180px">
+    <div style="width:{{ q.pct }}%;height:100%;background-image:var(--grad-green);min-width:2px"></div>
   </div>
+  <span class="mono t3" style="font-size:11.5px">{{ q.done }} / {{ q.total }} tagged</span>
+  <span class="note" style="margin-left:auto">
+    You are producing the only trustworthy data in this system.
+  </span>
 </div>
-<script>
-  document.getElementById('copysid').onclick = async () => {
-    const btn = document.getElementById('copysid');
-    try {
-      await navigator.clipboard.writeText(document.getElementById('sid').textContent);
-      btn.textContent = 'copied';
-    } catch (e) {
-      // clipboard API needs a secure context; over an SSH tunnel this is plain
-      // http://localhost, where Chrome allows it but other browsers may not.
-      // Select the text instead so ctrl-C still works.
-      const r = document.createRange();
-      r.selectNodeContents(document.getElementById('sid'));
-      window.getSelection().removeAllRanges();
-      window.getSelection().addRange(r);
-      btn.textContent = 'select+copy';
-    }
-    setTimeout(() => { btn.textContent = 'copy'; }, 1500);
-  };
-</script>
+{% endblock %}
 
-<div class="tiles">
-  <div class="tile"><div class="v">{{ d.turns }}</div><div class="l">Turns</div></div>
-  <div class="tile"><div class="v">${{ '%.2f'|format(d.tokens.total_cost) }}</div><div class="l">Est. cost</div></div>
-  <div class="tile"><div class="v">{{ d.tokens.total_tokens|n }}</div><div class="l">Total tokens</div></div>
-  <div class="tile"><div class="v" style="font-size:15px">{{ d.started.strftime('%Y-%m-%d %H:%M') if d.started else '—' }}</div><div class="l">Started</div></div>
-</div>
+{% block body %}
+<div class="wrap-wide" style="padding-top:22px">
+<div class="cols-tagging">
 
-<div class="card">
-  <h2>Token &amp; cost breakdown</h2>
-  <!-- Tokens and cost deliberately sit side by side. The four components bill at
-       very different rates, so the largest token count is usually not the
-       largest line on the bill -- showing only one of the two columns is what
-       made the old "Billable" figure misleading. The bar encodes share of COST,
-       since that is the question the page is asked. -->
-  <div class="sub">Rates differ per component: output bills at the model's output
-    rate, cache reads at 0.10x its input rate, cache writes at 1.25x. So tokens
-    and cost do not track each other.</div>
-  <div class="scroll"><table>
-    <thead><tr>
-      <th></th><th class="num">Tokens</th><th class="num">Cost</th>
-      <th style="width:30%">Share of cost</th><th class="num">%</th>
-    </tr></thead>
-    <tbody>
-    {% for r in d.tokens.rows %}
-      <tr>
-        <td>{{ r.name }}<div class="muted" style="font-size:11.5px">{{ r.note }}</div></td>
-        <td class="num">{{ r.tokens|n }}</td>
-        <td class="num">${{ '%.2f'|format(r.cost) }}</td>
-        <td>
-          <div style="background:var(--surface-0);border:1px solid var(--border);
-                      border-radius:4px;height:12px;overflow:hidden">
-            <div style="width:{{ r.cost_pct }}%;height:100%;background:var(--series-1);
-                        border-radius:4px"></div>
-          </div>
-        </td>
-        <td class="num">{{ r.cost_pct }}%</td>
-      </tr>
-    {% endfor %}
-      <tr>
-        <td style="font-weight:620">Total</td>
-        <td class="num" style="font-weight:620">{{ d.tokens.total_tokens|n }}</td>
-        <td class="num" style="font-weight:620">${{ '%.2f'|format(d.tokens.total_cost) }}</td>
-        <td></td><td></td>
-      </tr>
-    </tbody>
-  </table></div>
-</div>
+{# ── Reading pane ─────────────────────────────────────────────────────── #}
+<div class="reading">
+  <div style="display:flex;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:16px">
+    <div>
+      <div class="kicker" style="margin-bottom:6px">
+        Session {{ q.position or '?' }} of {{ q.pending }}</div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <button class="sid-chip" data-copy="{{ d.session_id }}" title="{{ d.session_id }}">
+          {{ d.session_id[:8] }}…{{ d.session_id[-4:] }} ⧉</button>
+        <span class="note">{{ d.user_name }}
+          · {{ d.started.strftime('%b %-d, %H:%M') if d.started else '—' }}
+          {% if d.duration %}· {{ d.duration }}{% endif %}
+          · {{ d.turns|num }} turns</span>
+      </div>
+    </div>
+    {# Stated on the page so the absence reads as deliberate rather than broken.
+       A tagger who thinks data is missing will go looking for it. #}
+    <div class="empty-note" style="margin-left:auto;max-width:270px">
+      Cost, model and classifier output are hidden on this page by design.
+    </div>
+  </div>
 
-<div class="card">
-  <h2>Tag this session</h2>
-  <div class="sub">Saved against your name ({{ session.get('tagger','anon') }}). Re-saving updates your own tag.</div>
-  <form method="post">
-    <label class="muted" style="display:block;margin-bottom:.3rem">Activity bucket</label>
-    <div style="display:flex;flex-wrap:wrap;gap:.9rem;margin-bottom:1rem">
-      {% for b in buckets %}
-      <label style="display:inline-flex;align-items:center;gap:.35rem">
-        <input type="radio" name="bucket" value="{{ b }}"> {{ b.replace('_',' ') }}
-      </label>
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
+    <div class="seg">
+      {% for m, label in [('first','First 3 user turns'), ('all','Full transcript'), ('user','User turns only')] %}
+        <a href="{{ url_for('tag_detail', session_id=d.session_id, mode=m) }}"
+           aria-current="{{ 'true' if mode == m else 'false' }}">{{ label }}</a>
       {% endfor %}
     </div>
-    <label class="muted" style="display:block;margin-bottom:.3rem">Task / ticket ID</label>
-    <input name="task_id" placeholder="e.g. PROJ-482 (free text for now)" style="width:280px">
-    <label class="muted" style="display:block;margin:.8rem 0 .3rem">Notes</label>
-    <textarea name="notes" rows="2" style="width:100%"></textarea>
-    <div style="margin-top:.9rem"><button class="primary" type="submit">Save tag</button></div>
-  </form>
-  {% if d.tags %}
-  <div style="margin-top:1.2rem">
-    <div class="muted" style="font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.4rem">Existing tags</div>
-    <table><thead><tr><th>Tagger</th><th>Bucket</th><th>Task</th><th>Notes</th></tr></thead><tbody>
-      {% for t in d.tags %}<tr><td>{{ t.tagged_by }}</td><td>{{ t.bucket or '—' }}</td>
-      <td>{{ t.task_id or '—' }}</td><td class="muted">{{ t.notes or '—' }}</td></tr>{% endfor %}
-    </tbody></table>
+    <span class="note">{{ d.turns|num }} turns · showing {{ turns|length }}</span>
   </div>
-  {% endif %}
-</div>
 
-<div class="card">
-  <h2>Conversation
-    <span class="badge">{{ d.messages|length }} message{{ 's' if d.messages|length != 1 }}</span>
-  </h2>
-  <div class="sub">The full main-thread conversation between the user and the
-    assistant. System messages are excluded — they are injected metadata, not
-    part of what was said. Turn-level tagging is not built yet; the per-turn
-    control below is a placeholder.</div>
-  {% if d.missing_turns %}
-  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
-    ⚠ {{ d.missing_turns }} turn{{ 's' if d.missing_turns != 1 }} from this session
-    could not be reconstructed into the conversation log, so the transcript below
-    is incomplete. Their content was captured and their tokens are counted — they
-    just cannot be placed in order. If what you can read is not enough to judge
-    the session, skip it rather than guessing.
-  </div>
-  {% endif %}
-  {% if d.hidden_msgs %}
-  <div class="muted" style="font-size:12px;margin-bottom:.6rem">
-    {{ d.hidden_msgs }} message{{ 's' if d.hidden_msgs != 1 }} from
-    {{ d.hidden_agents }} sub-agent{{ 's' if d.hidden_agents != 1 }} are not shown.
-    They run inside this session but are separate conversations, so mixing them
-    in would read as one jumbled transcript. Their tokens are still included in
-    the totals above.
-  </div>
-  {% endif %}
-  {% if not d.messages %}
-    <p class="muted">No stored messages for this session. It predates the dedup cutover
-      (2026-07-20) or hit the inline-fallback path, so its content lives in <code>raw_data</code> only.</p>
-  {% endif %}
-  {% for m in d.messages %}
-  <div style="border-top:1px solid var(--border);padding:.7rem 0">
-    <div style="display:flex;align-items:center;gap:.6rem;margin-bottom:.3rem">
-      <span class="badge">{{ m.role }}</span>
-      <span class="muted" style="font-size:12px">#{{ m.position }}</span>
-      <button disabled title="Turn-level tagging not built yet" style="margin-left:auto;opacity:.45;cursor:not-allowed">tag turn</button>
+  {% for t in turns %}
+    <div class="turn">
+      <div class="turn-meta">
+        <span>{{ t.role }}</span><span>#{{ t.position }}</span>
+        {% if t.rtl %}<span>rtl</span>{% endif %}
+      </div>
+      <div class="turn-body" {% if t.rtl %}dir="rtl" lang="he"{% endif %}>{{ t.text }}</div>
+      {% if t.truncated %}
+        <div class="note" style="margin-top:8px">
+          Clipped at 6,000 of {{ t.chars|num }} characters.
+        </div>
+      {% endif %}
     </div>
-    <div style="white-space:pre-wrap;font-size:13px;color:var(--text-secondary);max-height:200px;overflow:auto">{{ m.text or '(no text blocks)' }}</div>
-  </div>
+  {% else %}
+    <div class="empty-note">
+      This session has no readable transcript — its content could not be
+      reconstructed into the conversation log. Skip it rather than guessing.
+    </div>
   {% endfor %}
 </div>
+
+{# ── Labelling rail ───────────────────────────────────────────────────── #}
+<div class="sticky-rail">
+<form method="post" id="tagform">
+<div class="card" style="padding:0;overflow:hidden;box-shadow:var(--shadow-md)">
+
+  <div style="padding:18px 20px">
+    <div style="font-size:13.5px;margin-bottom:12px">What kind of work was this?</div>
+    {% for value, label in buckets %}
+      <label class="bucket-opt {{ 'is-last' if loop.last }}" data-key="{{ loop.index }}">
+        <input type="radio" name="bucket" value="{{ value }}"
+               {% if existing.bucket == value %}checked{% endif %}
+               style="position:absolute;opacity:0;width:0;height:0">
+        <kbd>{{ loop.index }}</kbd>
+        <span>{{ label }}</span>
+      </label>
+    {% endfor %}
+    <div class="note" style="margin-top:10px">
+      Pick 6 freely. &ldquo;Can't tell&rdquo; is data; a guess is not.
+    </div>
+    {% if err == 'bucket' %}
+      <div class="warn-box" style="margin-top:10px">Pick an activity first — 1 to 6.</div>
+    {% endif %}
+  </div>
+
+  <div style="padding:18px 20px;border-top:1px solid var(--line-soft)">
+    <div style="font-size:13.5px;margin-bottom:10px">Which ticket, if any?</div>
+    <input type="text" name="task_id" list="ticketlist" autocomplete="off"
+           placeholder="search or type a key" style="width:100%"
+           value="{{ existing.task_id or '' }}">
+    <datalist id="ticketlist">
+      {% for t in tickets %}<option value="{{ t.key }}">{{ t.summary }}</option>{% endfor %}
+    </datalist>
+    {% if tickets %}
+      <div style="margin-top:10px">
+        {% for t in tickets[:4] %}
+          <button type="button" class="btn ticket-pick" data-key="{{ t.key }}"
+                  style="margin:0 4px 4px 0;font-size:11.5px" title="{{ t.summary }}">{{ t.key }}</button>
+        {% endfor %}
+      </div>
+    {% endif %}
+    <button type="button" class="btn" id="noticket" style="margin-top:6px;font-size:11.5px">
+      <kbd>N</kbd> No ticket covers this</button>
+    <div class="note" style="margin-top:8px">
+      {% if tickets %}Ordered by your recent Jira activity — never by model score.
+      {% else %}Jira is not reachable right now; type a key if you know it.{% endif %}
+    </div>
+  </div>
+
+  <div style="padding:18px 20px;border-top:1px solid var(--line-soft)">
+    <div style="font-size:13.5px;margin-bottom:10px">How sure are you?</div>
+    <div class="seg" style="width:100%">
+      {% for value, label in confidences %}
+        <label class="seg-conf" style="flex:1;text-align:center;cursor:pointer">
+          <input type="radio" name="confidence" value="{{ value }}"
+                 {% if existing.confidence == value %}checked{% endif %}
+                 style="position:absolute;opacity:0;width:0;height:0">
+          <span>{{ label }}</span>
+        </label>
+      {% endfor %}
+    </div>
+    <textarea name="notes" rows="2" placeholder="notes (optional)"
+              style="width:100%;margin-top:12px">{{ existing.notes or '' }}</textarea>
+  </div>
+
+  <div style="padding:16px 20px;background:var(--surface-2);border-top:1px solid var(--line-soft)">
+    <button class="btn btn-green" type="submit" name="action" value="save"
+            style="width:100%;font-size:13px;padding:9px">Save &amp; next <kbd>⏎</kbd></button>
+    <div style="display:flex;gap:8px;margin-top:8px">
+      <button class="btn" type="submit" name="action" value="skip" style="flex:1"><kbd>S</kbd> Skip</button>
+      <label class="btn" style="flex:1;text-align:center;cursor:pointer">
+        <input type="checkbox" name="flagged" value="1" {% if existing.flagged %}checked{% endif %}
+               style="position:absolute;opacity:0;width:0;height:0">
+        <kbd>F</kbd> Flag
+      </label>
+    </div>
+    <div class="note" style="margin-top:10px" id="status">
+      {% if existing.bucket %}You tagged this as {{ existing.bucket.replace('_',' ') }}.
+      {% else %}{{ q.pending }} session{{ 's' if q.pending != 1 }} left in your queue.{% endif %}
+    </div>
+  </div>
+</div>
+</form>
+
+<div class="note" style="margin-top:14px;line-height:1.6">
+  Nothing the model concluded is shown here — not the cost, not the classifier's
+  guess, not the ticket it correlated. Your label is the only independent
+  measurement this system has.
+</div>
+</div>
+
+</div>
+</div>
+
+<style>
+  .bucket-opt {
+    display:flex; align-items:center; gap:9px; width:100%;
+    padding:9px 11px; margin-bottom:6px; cursor:pointer;
+    border:1px solid var(--line-soft); border-radius:var(--radius-sm);
+    font-size:13px; background:transparent;
+  }
+  .bucket-opt:hover { border-color:var(--line); }
+  /* "Can't tell" is visually set apart so it reads as a real answer rather
+     than a give-up button hidden among the others. */
+  .bucket-opt.is-last { border-style:dashed; color:var(--text-3); }
+  .bucket-opt:has(input:checked) {
+    background:rgba(217,180,95,.12); border-color:var(--gold); border-style:solid;
+  }
+  .bucket-opt:has(input:focus-visible) { outline:2px solid var(--gold); outline-offset:2px; }
+  .seg-conf:has(input:checked) { background:var(--surface-2); color:var(--text); border-radius:5px; }
+  .seg-conf { padding:5px 8px; color:var(--text-3); font-size:12.5px; }
+</style>
+
+<script>
+  (function () {
+    var form = document.getElementById('tagform');
+    document.querySelectorAll('.ticket-pick').forEach(function (b) {
+      b.addEventListener('click', function () {
+        form.querySelector('input[name=task_id]').value = b.dataset.key;
+      });
+    });
+    document.getElementById('noticket').addEventListener('click', function () {
+      form.querySelector('input[name=task_id]').value = '';
+    });
+
+    document.addEventListener('keydown', function (e) {
+      // Ignored while typing: the notes field and the ticket search both take
+      // letters and digits, and stealing those keys makes the form unusable.
+      var t = e.target.tagName;
+      if (t === 'INPUT' || t === 'TEXTAREA' || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key >= '1' && e.key <= '6') {
+        var el = document.querySelector('.bucket-opt[data-key="' + e.key + '"] input');
+        if (el) { el.checked = true; e.preventDefault(); }
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (!form.querySelector('input[name=bucket]:checked')) {
+          document.getElementById('status').textContent = 'Pick an activity first — 1 to 6.';
+          return;
+        }
+        form.querySelector('button[value=save]').click();
+      } else if (e.key.toLowerCase() === 's') {
+        e.preventDefault(); form.querySelector('button[value=skip]').click();
+      } else if (e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        var f = form.querySelector('input[name=flagged]'); f.checked = !f.checked;
+      } else if (e.key.toLowerCase() === 'n') {
+        e.preventDefault(); form.querySelector('input[name=task_id]').value = '';
+      }
+    });
+  })();
+</script>
 {% endblock %}

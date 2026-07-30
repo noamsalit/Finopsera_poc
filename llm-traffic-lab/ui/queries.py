@@ -1260,3 +1260,155 @@ def session_inferred(cur, session_id):
             "noise_max": max((c["confidence"] for c in noise), default=0),
             "candidates": len(tickets["correlated"]), "strong": len(strong),
             "tags": tags}
+
+
+# The six choices on the tagging rail. "can_t_tell" is deliberately one of them:
+# a human reading the transcript and being unable to determine the work is a
+# fact worth recording, and a far better outcome than a coerced guess that later
+# gets treated as ground truth.
+TAG_BUCKETS = [
+    ("development", "Development"),
+    ("debugging", "Debugging"),
+    ("research", "Research"),
+    ("planning_design", "Planning & design"),
+    ("operations", "Operations"),
+    ("can_t_tell", "Can't tell from the transcript"),
+]
+TAG_CONFIDENCE = [("sure", "Sure"), ("fairly", "Fairly"), ("guessing", "Guessing")]
+
+
+def tagging_queue(cur, tagger, session_id=None):
+    """Position in the queue, and the next untagged session for this tagger.
+
+    Ordered oldest-first rather than by cost. Ordering by cost would hand the
+    tagger the three sessions that dominate spend before anything else, and a
+    ground-truth set skewed to outliers is worse than a smaller balanced one.
+    """
+    cur.execute("""
+        select s.session_id
+        from sessions s
+        where not exists (select 1 from session_tags t
+                          where t.session_id = s.session_id and t.tagged_by = %(who)s)
+          and coalesce(s.turn_count, 0) > 0
+        -- Readable sessions first, oldest-first within that. Ordering purely by
+        -- date put a session whose entire transcript is "quota" / "#" at the
+        -- front of the queue: nothing to judge, so the only correct action is
+        -- to skip, and a queue that opens with unskippable-looking work burns
+        -- the tagger's attention before any real judgement happens. Sessions
+        -- with no reconstructable transcript still appear, just last.
+        order by (exists (select 1 from session_messages m
+                          where m.session_id = s.session_id
+                            and m.agent_id is null and m.role = 'user'
+                            and length(m.content::text) > 400)) desc,
+                 s.started_at nulls last
+    """, {"who": tagger})
+    pending = [r[0] for r in cur.fetchall()]
+
+    cur.execute("select count(*) from session_tags where tagged_by = %s", (tagger,))
+    done = cur.fetchone()[0]
+    cur.execute("select count(*) from sessions where coalesce(turn_count,0) > 0")
+    total = cur.fetchone()[0]
+
+    current = session_id or (pending[0] if pending else None)
+    try:
+        idx = pending.index(current) + 1
+    except ValueError:
+        idx = None
+    nxt = None
+    if current in pending:
+        i = pending.index(current)
+        nxt = pending[i + 1] if i + 1 < len(pending) else None
+    elif pending:
+        nxt = pending[0]
+
+    return {"current": current, "next": nxt, "position": idx,
+            "pending": len(pending), "done": done, "total": total,
+            "pct": 100.0 * done / total if total else 0}
+
+
+def tagging_transcript(cur, session_id, mode="first"):
+    """The transcript, for reading. Deliberately returns no cost, no model and
+    no classifier output -- see the note on the page itself.
+
+    mode: 'first' (opening user turns), 'user' (user turns only), 'all'.
+    """
+    cur.execute("""
+        select position, role, content from session_messages
+        where session_id = %s and agent_id is null and role <> 'system'
+        order by position
+    """, (session_id,))
+    out = []
+    for position, role, content in cur.fetchall():
+        blocks = content.get("content") if isinstance(content, dict) else None
+        if not isinstance(blocks, list):
+            continue
+        parts = []
+        for b in blocks:
+            if isinstance(b, dict) and b.get("type") == "text":
+                t = strip_injected(b.get("text") or "") if role == "user" else (b.get("text") or "")
+                if t:
+                    parts.append(t)
+        text = "\n\n".join(parts)
+        if not text:
+            continue
+        out.append({"position": position, "role": role, "text": text,
+                    "rtl": is_rtl(text), "chars": len(text)})
+
+    if mode == "user":
+        out = [m for m in out if m["role"] == "user"]
+    elif mode == "first":
+        users, keep = 0, []
+        for m in out:
+            keep.append(m)
+            if m["role"] == "user":
+                users += 1
+                if users >= 3:
+                    break
+        out = keep
+    # Long turns are clipped for reading. The tagger is judging what the session
+    # was ABOUT, and a 313k-character turn does not help them do that.
+    for m in out:
+        m["truncated"] = m["chars"] > 6000
+        if m["truncated"]:
+            m["text"] = m["text"][:6000]
+    return out
+
+
+def jira_recent_tickets(limit=8):
+    """Tickets for the tagging rail, ordered by the tagger's recent Jira
+    activity -- never by model score.
+
+    Ordering by correlation confidence would put the model's answer at the top
+    of the list and quietly make it the default choice, which is precisely the
+    anchoring this page exists to avoid. Returns [] on any failure: the ticket
+    field is optional, and a Jira outage must not block tagging.
+    """
+    try:
+        import os
+        from jira import JIRA
+        client = JIRA(server=os.environ["JIRA_URL"],
+                      basic_auth=(os.environ["JIRA_USER"], os.environ["JIRA_API_TOKEN"]))
+        issues = client.search_issues(
+            'assignee = currentUser() AND status in ("To Do","In Progress") ORDER BY updated DESC',
+            maxResults=limit)
+        return [{"key": i.key, "summary": i.fields.summary} for i in issues]
+    except Exception:
+        return []
+
+
+def save_tag_full(cur, session_id, tagged_by, bucket, task_id, confidence, notes, flagged):
+    """Upsert one tagger's verdict. Re-saving replaces that tagger's own row and
+    never touches anyone else's -- two taggers on one session is the point."""
+    cur.execute("""
+        insert into session_tags (session_id, tagged_by, activity_bucket, task_id,
+                                  confidence, notes, flagged)
+        values (%s,%s,%s,%s,%s,%s,%s)
+        on conflict (session_id, tagged_by) do update
+          set activity_bucket = excluded.activity_bucket,
+              task_id = excluded.task_id,
+              confidence = excluded.confidence,
+              notes = excluded.notes,
+              flagged = excluded.flagged,
+              updated_at = now()
+    """, (session_id, tagged_by, bucket or None, task_id or None,
+          confidence or None, notes or None, bool(flagged)))

@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% set active = 'tag' %}
+{% block title %}Tagging complete · FinopsEra Hub{% endblock %}
+{% block body %}
+<div class="wrap" style="padding-top:60px;max-width:640px">
+  <div class="card" style="text-align:center;padding:44px 34px">
+    <div data-metal="green" class="mono" style="font-size:48px;font-weight:600">{{ q.done }}</div>
+    <h1 style="font-size:24px;margin:10px 0">Nothing left in your queue</h1>
+    <div class="note" style="line-height:1.7">
+      You have tagged {{ q.done }} of {{ q.total }} session{{ 's' if q.total != 1 }}.
+      Every activity figure on the dashboard is a model guess until these labels
+      are used to check it.
+    </div>
+    <div style="margin-top:22px">
+      <a class="btn btn-gold" href="{{ url_for('dashboard') }}">Back to the dashboard</a>
+    </div>
+  </div>
+</div>
+{% endblock %}

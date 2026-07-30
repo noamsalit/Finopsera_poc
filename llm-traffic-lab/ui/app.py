@@ -132,9 +132,17 @@ def session_latest():
 @app.route("/tag")
 @login_required
 def tag_list():
+    """Send the tagger straight to work rather than to a menu.
+
+    Choosing which session to tag is not a decision worth making 78 times, and
+    a list of sessions would have to describe them somehow -- any description
+    rich enough to choose from starts leaking what the session was about.
+    """
     with admin_conn().cursor() as cur:
-        rows = queries.untagged_sessions(cur)
-    return render_template("tag_list.html", sessions=rows)
+        q = queries.tagging_queue(cur, session.get("tagger", "anon"))
+    if q["current"]:
+        return redirect(url_for("tag_detail", session_id=q["current"]))
+    return render_template("tag_done.html", q=q)
 
 
 @app.route("/session/<session_id>")
@@ -162,22 +170,61 @@ def session_view(session_id):
 @app.route("/tag/<session_id>", methods=["GET", "POST"])
 @login_required
 def tag_detail(session_id):
+    """The tagging view. It shows NO model output -- no cost, no model name, no
+    classifier verdict, no correlated ticket -- and says so on the page.
+
+    Taggers produce the ground truth these classifiers will be judged against.
+    Showing them the machine's answer first would anchor the judgement and
+    quietly convert an independent label into agreement with the model, which
+    is worth nothing as evaluation data.
+    """
+    tagger = session.get("tagger", "anon")
     conn = admin_conn()
+
     if request.method == "POST":
+        bucket = request.form.get("bucket") or None
+        if not bucket and request.form.get("action") != "skip":
+            # Saving with no bucket is a slip, not an opinion. "Can't tell" is
+            # on the rail for the genuine case and is stored as a real value.
+            return redirect(url_for("tag_detail", session_id=session_id, err="bucket"))
         with conn.cursor() as cur:
-            queries.save_tag(
-                cur, session_id, session.get("tagger", "anon"),
-                request.form.get("bucket") or None,
-                request.form.get("task_id", "").strip(),
-                request.form.get("notes", "").strip(),
-            )
+            if request.form.get("action") != "skip":
+                queries.save_tag_full(
+                    cur, session_id, tagger, bucket,
+                    request.form.get("task_id", "").strip(),
+                    request.form.get("confidence") or None,
+                    request.form.get("notes", "").strip(),
+                    request.form.get("flagged") == "1",
+                )
+            q = queries.tagging_queue(cur, tagger, session_id)
         conn.commit()
-        return redirect(url_for("tag_list"))
+        nxt = q["next"]
+        return redirect(url_for("tag_detail", session_id=nxt) if nxt
+                        else url_for("tag_list"))
+
     with conn.cursor() as cur:
-        detail = queries.session_detail(cur, session_id)
-    if detail is None:
-        return "No such session", 404
-    return render_template("tag_detail.html", d=detail, buckets=queries.BUCKETS)
+        cur.execute("select session_id, account_user, started_at, updated_at, turn_count "
+                    "from sessions where session_id = %s", (session_id,))
+        row = cur.fetchone()
+        if row is None:
+            return "No such session", 404
+        mode = request.args.get("mode", "first")
+        meta = {"session_id": row[0], "user_name": queries.display_user(row[1]),
+                "started": row[2], "updated": row[3], "turns": row[4] or 0,
+                "duration": queries._humanise_span(row[2], row[3])}
+        turns = queries.tagging_transcript(cur, session_id, mode)
+        q = queries.tagging_queue(cur, tagger, session_id)
+        cur.execute("""select activity_bucket, task_id, confidence, notes, flagged
+                       from session_tags where session_id = %s and tagged_by = %s""",
+                    (session_id, tagger))
+        mine = cur.fetchone()
+    existing = ({"bucket": mine[0], "task_id": mine[1], "confidence": mine[2],
+                 "notes": mine[3], "flagged": mine[4]} if mine else {})
+    return render_template("tag_detail.html", d=meta, turns=turns, q=q, mode=mode,
+                           buckets=queries.TAG_BUCKETS,
+                           confidences=queries.TAG_CONFIDENCE,
+                           tickets=queries.jira_recent_tickets(),
+                           existing=existing, err=request.args.get("err"))
 
 
 # ---------------------------------------------------------------- chat ------
