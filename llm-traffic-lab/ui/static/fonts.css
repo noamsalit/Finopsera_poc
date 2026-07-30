@@ -1,0 +1,59 @@
+/* Self-hosted webfonts.
+ *
+ * Fetched from Google Fonts at build time and vendored, NOT linked: this app is
+ * served over an SSH tunnel on a box that may not resolve fonts.googleapis.com,
+ * and a blocked webfont costs a render-blocking timeout on every page load.
+ *
+ * Only the subsets this UI can display are included -- latin for the two Latin
+ * families, hebrew for Noto. Shipping every unicode-range subset Google offers
+ * would be roughly 1.5MB for a two-language interface.
+ *
+ * Filenames carry the weight because a family can ship separate files per
+ * weight within one subset (IBM Plex Mono does), and keying on family+subset
+ * alone silently overwrites one with the other.
+ *
+ * Inter, IBM Plex Mono and Noto Sans Hebrew are all SIL Open Font License 1.1.
+ * font-display:swap is kept from the source CSS: text paints immediately in the
+ * fallback and reflows once the face arrives, which beats a blank page.
+ */
+
+/* Inter latin 400-600 */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url(fonts/inter-latin-400-600.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* IBM Plex Mono latin 400 */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url(fonts/ibmplexmono-latin-400.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* IBM Plex Mono latin 600 */
+@font-face {
+  font-family: 'IBM Plex Mono';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url(fonts/ibmplexmono-latin-600.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+/* Noto Sans Hebrew hebrew 400-500 */
+@font-face {
+  font-family: 'Noto Sans Hebrew';
+  font-style: normal;
+  font-weight: 400 500;
+  font-stretch: 100%;
+  font-display: swap;
+  src: url(fonts/notosanshebrew-hebrew-400-500.woff2) format('woff2');
+  unicode-range: U+0307-0308, U+0590-05FF, U+200C-2010, U+20AA, U+25CC, U+FB1D-FB4F;
+}

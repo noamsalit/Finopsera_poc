@@ -538,10 +538,13 @@ def untagged_sessions(cur, limit=200):
 #     scope clause rather than assuming all time.
 # ═══════════════════════════════════════════════════════════════════════════
 
-# A placeholder, NOT a measured figure. The design leads with spend against
-# budget, and no budget exists in the database. Everything derived from this is
-# arithmetic on an invented number, so none of it may carry the "measured"
-# green treatment -- the design uses gold for these, which is why that matters.
+# The monthly AI budget, confirmed with the owner (2026-07-30). It is a policy
+# figure held in config, not something measured from captured traffic -- there
+# is no budget in the database and there is no invoice being reconciled against.
+# So while the number is real, everything derived from it (percent used, amount
+# remaining, projected month) is arithmetic on a target rather than an observed
+# quantity, and none of it may carry the "measured" green treatment. The design
+# uses gold for these, which is what keeps that distinction visible.
 BUDGET_USD = 100_000.0
 
 # Buckets a classifier can assign. Two distinct absences follow it, and they are
