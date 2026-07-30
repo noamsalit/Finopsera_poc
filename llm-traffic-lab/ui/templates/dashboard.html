@@ -46,18 +46,6 @@
         <div data-metal="green" class="mono" style="font-size:34px;font-weight:600">{{ budget.pct_used|pct }}</div>
         <div class="t3" style="font-size:12px;margin-top:4px">of budget used</div>
       </div>
-      <div>
-        <div class="mono" style="font-size:34px">{{ budget.remaining|money }}</div>
-        <div class="t3" style="font-size:12px;margin-top:4px">left this month</div>
-      </div>
-      <div>
-        <div class="mono t2" style="font-size:34px">
-          {% if budget.projected %}{{ budget.projected|money }}{% else %}{{ budget.days }} days{% endif %}
-        </div>
-        <div class="t3" style="font-size:12px;margin-top:4px">
-          {% if budget.projected %}projected full month{% else %}of history captured{% endif %}
-        </div>
-      </div>
     </div>
   </div>
 
