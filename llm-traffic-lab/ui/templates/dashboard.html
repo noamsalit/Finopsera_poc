@@ -55,12 +55,43 @@
     </div>
   </div>
 
-  <div class="track" style="height:22px;margin:26px 0 10px">
-    <div class="track-fill" style="width:{{ budget.bar_pct }}%"></div>
+  {% if daily %}
+  <div style="margin:26px 0 4px">
+    <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+      <span class="kicker">Spend per day</span>
+      <span class="note">peak {{ daily.peak|money }} on
+        {{ daily.peak_date.strftime('%b %-d') }} · {{ daily.active }} of
+        {{ daily.count }} days had any spend</span>
+    </div>
+
+    {# preserveAspectRatio="none" would stretch the bars horizontally on a wide
+       card and squash the rounded ends; the viewBox is sized to the day count
+       so each column keeps its proportions instead. #}
+    <svg viewBox="0 0 1140 96" style="width:100%;height:96px;overflow:visible"
+         role="img" aria-label="Spend per day">
+      {% set n = daily.days|length %}
+      {% set bw = 1140.0 / n %}
+      {% for d in daily.days %}
+        {% set h = [d.height_pct * 0.78, 1.5]|max %}
+        <rect x="{{ loop.index0 * bw + 1 }}" y="{{ 78 - h }}"
+              width="{{ [bw - 2, 1.5]|max }}" height="{{ h }}" rx="1.5"
+              {# A zero day is drawn as a hairline on the baseline in --line,
+                 not omitted: a missing column and a $0 column mean different
+                 things, and only one of them is true here. #}
+              fill="{{ 'var(--line)' if d.zero else 'var(--gold)' }}">
+          <title>{{ d.date.strftime('%b %-d') }} — {{ d.cost|money }}</title>
+        </rect>
+      {% endfor %}
+      <line x1="0" y1="78" x2="1140" y2="78" stroke="var(--line-soft)" stroke-width="1"/>
+    </svg>
+
+    <div class="mono t3" style="display:flex;justify-content:space-between;font-size:11px">
+      <span>{{ daily.days[0].date.strftime('%b %-d') }}</span>
+      <span>{{ daily.total|money }} over {{ daily.count }} days</span>
+      <span>{{ daily.days[-1].date.strftime('%b %-d') }}</span>
+    </div>
   </div>
-  <div class="mono t3" style="display:flex;justify-content:space-between;font-size:11px">
-    <span>$0</span><span>{{ (budget.budget / 2)|money }}</span><span>{{ budget.budget|money }}</span>
-  </div>
+  {% endif %}
 
   <div style="margin-top:26px;padding-top:20px;border-top:1px solid var(--line-soft)">
     <div class="kicker" style="margin-bottom:14px">By vendor</div>

@@ -1420,3 +1420,50 @@ def save_tag_full(cur, session_id, tagged_by, bucket, task_id, confidence, notes
               updated_at = now()
     """, (session_id, tagged_by, bucket or None, task_id or None,
           confidence or None, notes or None, bool(flagged)))
+
+
+def daily_spend(cur, scope):
+    """Spend per calendar day, with zero-spend days present.
+
+    generate_series fills the gaps deliberately: 15 of the 29 captured days have
+    any spend at all, and plotting only those would compress two weeks of
+    silence into adjacent columns and misrepresent the shape as steady daily
+    usage. A day with no spend is information.
+
+    Linear, not log, unlike the session distribution: there the question is
+    "what does a typical session cost", so an outlier crushes the answer. Here
+    the question is "when did the money go", and the three days that dominate
+    the month ARE the answer.
+    """
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        with spend as (
+            select r.captured_at::date d, {_cost_sql()} cost
+            from token_counters tc
+            join raw_data r on r.id = tc.raw_id
+                           and split_part(r.path, '?', 1) = '/v1/messages'
+            join sessions s on s.session_id = tc.session_id
+            where true {where}
+            group by 1
+        ), bounds as (
+            select min(d) lo, max(d) hi from spend
+        )
+        select g::date, coalesce(sp.cost, 0)
+        from bounds, generate_series(bounds.lo, bounds.hi, interval '1 day') g
+        left join spend sp on sp.d = g::date
+        order by 1
+    """, params)
+    rows = [{"date": d, "cost": float(c or 0)} for d, c in cur.fetchall()]
+    if not rows:
+        return None
+
+    peak = max(r["cost"] for r in rows) or 1.0
+    total = sum(r["cost"] for r in rows)
+    for r in rows:
+        r["height_pct"] = 100.0 * r["cost"] / peak
+        r["zero"] = r["cost"] == 0
+    top = max(rows, key=lambda r: r["cost"])
+    return {"days": rows, "peak": peak, "peak_date": top["date"],
+            "total": total, "count": len(rows),
+            "active": sum(1 for r in rows if not r["zero"]),
+            "avg_active": total / max(1, sum(1 for r in rows if not r["zero"]))}
