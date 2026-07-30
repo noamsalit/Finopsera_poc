@@ -98,7 +98,7 @@ def dashboard():
             months=queries.available_months(cur),
             scope_label=queries.scope_summary(cur, scope),
             budget=queries.budget_panel(cur, scope),
-            daily=queries.daily_spend_by_bucket(cur, scope),
+            daily=queries.daily_spend(cur, scope),
             activity=queries.cost_by_activity(cur, scope),
             tasks=queries.task_costs(cur, scope),
             accounts=queries.cost_by_account(cur, scope),
