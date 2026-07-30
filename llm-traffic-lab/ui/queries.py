@@ -934,7 +934,15 @@ def trust_tiles(cur, scope):
     tagged = cur.fetchone()[0]
 
     return {
+        # Deliberately NOT rounded up. 7,321 of 7,357 turns is 99.51%, which
+        # renders as "100%" at zero decimals and gets captioned "All turns
+        # priced" -- an overclaim on the one tile whose whole job is to state
+        # how much of the page can be trusted. `billing_exact` lets the
+        # template say "all" only when it is actually all.
         "billing_pct": 100.0 * priced / turns if turns else 0,
+        "billing_exact": priced == turns,
+        "priced": priced,
+        "unpriced": turns - priced,
         "turns": turns,
         "attribution_pct": 100.0 * attributed / sessions if sessions else 0,
         "attributed": attributed, "sessions": sessions,

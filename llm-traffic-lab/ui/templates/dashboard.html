@@ -323,10 +323,20 @@
 <h2 class="section">How much of this can you trust</h2>
 <div class="seams" style="grid-template-columns:repeat(4,1fr)">
   <div>
-    <div data-metal="green" class="mono" style="font-size:30px;font-weight:600">{{ trust.billing_pct|pct(0) }}</div>
+    <div data-metal="green" class="mono" style="font-size:30px;font-weight:600">
+      {{ trust.billing_pct|pct(0) if trust.billing_exact else trust.billing_pct|pct(1) }}</div>
     <div style="font-size:12.5px" class="t2">Billing coverage</div>
-    <div class="note" style="margin-top:6px">All {{ trust.turns|num }} turns priced from
-      proxy-captured token counts. Measured, not inferred.</div>
+    <div class="note" style="margin-top:6px">
+      {% if trust.billing_exact %}
+        All {{ trust.turns|num }} turns priced from proxy-captured token counts.
+        Measured, not inferred.
+      {% else %}
+        {{ trust.priced|num }} of {{ trust.turns|num }} turns priced from
+        proxy-captured token counts. The other {{ trust.unpriced|num }} arrived
+        without a usable payload, so their cost is unknown and missing from every
+        figure above — not zero.
+      {% endif %}
+    </div>
   </div>
   <div>
     <div class="mono t2" style="font-size:30px">{{ trust.attribution_pct|pct(0) }}</div>
