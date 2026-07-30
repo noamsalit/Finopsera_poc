@@ -1,54 +1,150 @@
 {% extends "base.html" %}
 {% set active = 'chat' %}
-{% block title %}Chat · Finops{% endblock %}
+{% block title %}Ask · FinopsEra Hub{% endblock %}
+
 {% block body %}
-<div class="card">
-  <h2>Ask about the data</h2>
-  <div class="sub">Claude writes SQL and runs it as <code>finops_readonly</code> —
-    it cannot modify anything. The generated SQL is shown so answers are auditable.</div>
-  <div style="display:flex;gap:.6rem">
-    <input id="q" style="flex:1" placeholder="e.g. how many sessions in the last 24 hours were development work?">
-    <button class="primary" id="go">Ask</button>
+<div class="wrap-narrow" style="padding-top:30px">
+
+  <div id="thread" style="display:flex;flex-direction:column;gap:26px;min-height:40vh">
+    <div class="answer t2">
+      Ask about the captured spend in plain English. Answers about cost come
+      from the billing table and are measured. Answers about activity or tickets
+      are model inferences, and are labelled as such.
+    </div>
   </div>
-  <div class="muted" style="font-size:12.5px;margin-top:.5rem">
-    Takes ~30–60s. Two Claude calls per question: one to write the query,
-    one to read the results back and answer in plain English.
+
+  {# Sticky composer: the thread grows downward and the input should not walk
+     off the bottom of a long answer. #}
+  <div style="position:sticky;bottom:0;padding:18px 0 26px;margin-top:26px;
+              background-color:var(--bg);background-image:var(--bg-image,none);
+              background-attachment:fixed">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px" id="chips">
+      {% for c in ["where did the money actually go this month?",
+                   "how much are we spending on debugging vs building?",
+                   "which sessions cost more than $10?"] %}
+        <button type="button" class="chip suggestion" style="cursor:pointer;text-transform:none;
+                letter-spacing:0;font-family:var(--font-body);font-size:12px">{{ c }}</button>
+      {% endfor %}
+    </div>
+    <form id="askform" style="display:flex;gap:8px">
+      <input type="text" id="q" autocomplete="off" style="flex:1;padding:11px 14px;font-size:14px"
+             placeholder="ask anything about the captured spend">
+      <button class="btn btn-gold" type="submit" style="padding:11px 20px;font-size:13px">Ask</button>
+    </form>
+    <div class="note" style="margin-top:8px">
+      Two model round trips per question — question to SQL, then rows to prose.
+      Expect a few seconds.
+    </div>
   </div>
 </div>
-<div id="out"></div>
+
 <script>
-const out=document.getElementById('out'), q=document.getElementById('q'), go=document.getElementById('go');
-function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
-async function ask(){
-  const question=q.value.trim(); if(!question) return;
-  go.disabled=true; go.textContent='Thinking…';
-  const card=document.createElement('div'); card.className='card';
-  card.innerHTML='<h2>'+esc(question)+'</h2><div class="sub">Running…</div>';
-  out.prepend(card);
-  try{
-    const r=await fetch('/chat/ask',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({question})});
-    const d=await r.json();
-    let h='<h2>'+esc(question)+'</h2>';
-    // The answer is the product. SQL and rows are evidence you can audit,
-    // so they stay available but collapsed rather than being the response.
-    if(d.answer) h+='<div style="font-size:15px;line-height:1.55;margin-bottom:.9rem">'+esc(d.answer)+'</div>';
-    if(d.error) h+='<div style="color:#e34948;margin-bottom:.8rem">'+esc(d.error)+'</div>';
-    if(d.sql||d.result){
-      h+='<details><summary class="muted" style="cursor:pointer;font-size:12.5px">Show the query and rows behind this</summary><div style="margin-top:.7rem">';
-      if(d.sql) h+='<pre style="overflow-x:auto;background:var(--surface-0);padding:.7rem;border-radius:7px;font-size:12.5px">'+esc(d.sql)+'</pre>';
-      if(d.result){
-        h+='<div class="scroll"><table><thead><tr>'+d.result.cols.map(c=>'<th>'+esc(c)+'</th>').join('')+
-           '</tr></thead><tbody>'+d.result.rows.map(row=>'<tr>'+row.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+
-           '</tbody></table></div>';
-        if(!d.result.rows.length) h+='<p class="muted">No rows returned.</p>';
+  var thread = document.getElementById('thread');
+  var form = document.getElementById('askform');
+  var input = document.getElementById('q');
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  document.querySelectorAll('.suggestion').forEach(function (b) {
+    b.addEventListener('click', function () { input.value = b.textContent.trim(); input.focus(); });
+  });
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var q = input.value.trim();
+    if (!q) return;
+    input.value = '';
+
+    thread.appendChild(el('div', 'bubble-user', q));
+    var pending = el('div', 'answer t3', 'thinking…');
+    thread.appendChild(pending);
+    pending.scrollIntoView({ block: 'end' });
+
+    fetch('{{ url_for("chat_ask") }}', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question: q })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      pending.remove();
+      var wrap = el('div');
+
+      if (d.error) {
+        var w = el('div', 'warn-box', d.error);
+        wrap.appendChild(w);
+        if (d.sql) wrap.appendChild(sqlBlock(d.sql));
+        thread.appendChild(wrap);
+        wrap.scrollIntoView({ block: 'end' });
+        return;
       }
-      h+='</div></details>';
-    }
-    card.innerHTML=h;
-  }catch(e){ card.innerHTML='<h2>'+esc(question)+'</h2><div style="color:#e34948">'+esc(String(e))+'</div>'; }
-  go.disabled=false; go.textContent='Ask'; q.value='';
-}
-go.onclick=ask; q.onkeydown=e=>{if(e.key==='Enter')ask();};
+
+      // The reliability box comes BEFORE the answer, not after it. A caveat
+      // under a number is read after the number has already been believed.
+      if (d.reliability && !d.reliability.answerable) {
+        var box = el('div', 'warn-box');
+        box.style.marginBottom = '14px';
+        box.appendChild(el('div', null,
+          "I can answer this, but not reliably — and I'd rather say so than give " +
+          "you a number you'd repeat in a meeting."));
+        var ul = el('ul');
+        ul.style.margin = '10px 0 0';
+        ul.style.paddingLeft = '18px';
+        [
+          'The two classifiers agree on ' + Math.round(d.reliability.agreement) + '% of turns.',
+          Math.round(d.reliability.gap_pct) + '% of spend has no activity label at all.',
+          d.reliability.tagged + ' of ' + d.reliability.sessions +
+            ' sessions have been checked by a human.'
+        ].forEach(function (t) { ul.appendChild(el('li', null, t)); });
+        box.appendChild(ul);
+        wrap.appendChild(box);
+      }
+
+      var a = el('div', 'answer', d.answer || '(no answer)');
+      if (d.provenance === 'inferred') a.classList.add('t2');
+      wrap.appendChild(a);
+
+      var meta = el('div');
+      meta.style.cssText = 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px';
+      var chip = el('span', 'chip ' + (d.provenance === 'measured' ? 'chip-measured' : 'chip-inferred'),
+                    d.provenance === 'measured' ? 'measured · billing table'
+                                                : 'inferred · model output');
+      meta.appendChild(chip);
+
+      // The query disclosure is a trust feature: an answer you cannot check is
+      // an answer you have to take on faith.
+      var toggle = el('button', 'btn', 'show the query');
+      toggle.style.fontSize = '11.5px';
+      var pre = sqlBlock(d.sql);
+      pre.style.display = 'none';
+      toggle.addEventListener('click', function () {
+        var open = pre.style.display === 'none';
+        pre.style.display = open ? 'block' : 'none';
+        toggle.textContent = open ? 'hide query' : 'show the query';
+      });
+      meta.appendChild(toggle);
+
+      if (d.result && d.result.rows) {
+        meta.appendChild(el('span', 'note', d.result.rows.length + ' row' +
+                            (d.result.rows.length === 1 ? '' : 's')));
+      }
+      wrap.appendChild(meta);
+      wrap.appendChild(pre);
+      thread.appendChild(wrap);
+      wrap.scrollIntoView({ block: 'end' });
+    }).catch(function (err) {
+      pending.remove();
+      thread.appendChild(el('div', 'warn-box', 'Request failed: ' + err));
+    });
+  });
+
+  function sqlBlock(sql) {
+    var pre = el('pre', 'sql', sql || '');
+    pre.style.marginTop = '10px';
+    return pre;
+  }
 </script>
 {% endblock %}

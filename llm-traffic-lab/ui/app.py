@@ -283,10 +283,34 @@ CRITICAL FACTS -- ignoring these produces wrong answers:
   credentials). Its absence is a config gap, not a finding.
 * raw_data holds ~21k non-conversation telemetry rows. Filter by path.
 
+COST -- USE THIS EXPRESSION VERBATIM. Do not write your own pricing.
+There is no cost column: dollars are derived from token counts and per-model
+rates. Inventing rates (e.g. matching model names with ILIKE) produces numbers
+that disagree with every other page in this app, which is worse than no answer.
+The canonical expression, already grouped, is:
+
+{COST_SQL}
+
+It must be used with the real-turns join, because /v1/messages/count_tokens
+calls also carry token_counters rows and are not billable turns:
+
+    from token_counters tc
+    join raw_data r on r.id = tc.raw_id
+                   and split_part(r.path, '?', 1) = '/v1/messages'
+
 RULES:
 * Output ONLY the SQL. No prose, no markdown fences, no explanation.
 * SELECT only. Always add a LIMIT (max 200).
+* Any question about cost, spend, dollars or price MUST use the COST expression
+  above unchanged.
 """
+
+# Injected rather than written out, so the prompt can never drift from the
+# pricing table the rest of the app bills from. The chat contradicting the
+# dashboard on the same figure is the fastest way to make both untrustworthy --
+# it reported $210.96 for a session the dashboard priced at $140.86, because it
+# had no rates and guessed them from the model name.
+SCHEMA_SKILL = SCHEMA_SKILL.replace("{COST_SQL}", "    " + queries._cost_sql())
 
 # Belt-and-braces only. The REAL guarantee is that this runs as finops_readonly,
 # which has no write grants -- so even a query that slips past this regex cannot
@@ -335,6 +359,40 @@ def _strip_fences(text):
     return text.strip()
 
 
+# Tables whose contents are model output. A query that touches any of them is
+# answering from inference, and the answer has to say so -- the entire design
+# rests on measured and inferred never looking alike, and an answer in prose is
+# the easiest place for that distinction to quietly disappear.
+_INFERRED_SOURCES = ("worker_findings", "turn_classification", "task_ids",
+                     "classification", "session_tags")
+
+
+def classify_provenance(sql):
+    """-> 'inferred' | 'measured', from what the query actually reads."""
+    low = (sql or "").lower()
+    return "inferred" if any(t in low for t in _INFERRED_SOURCES) else "measured"
+
+
+def reliability_note(cur):
+    """The reasons an inferred answer cannot be trusted yet, with live numbers.
+
+    Computed rather than hardcoded: the whole point is that these figures move
+    as tagging progresses, and a stale "21%" in the copy would itself become a
+    thing the page asserts without checking.
+    """
+    trust = queries.trust_tiles(cur, "all")
+    activity = queries.cost_by_activity(cur, "all")
+    return {
+        "agreement": trust["agreement_pct"],
+        "agree": trust["agree"], "both": trust["both"],
+        "gap_pct": activity["gap_pct"],
+        "tagged": trust["tagged"], "sessions": trust["sessions"],
+        # Below this, an inferred answer is not worth stating as a number.
+        # Zero human labels means nothing has ever checked the classifiers.
+        "answerable": trust["tagged"] > 0,
+    }
+
+
 def answer_question(question):
     """Two round trips: question -> SQL, then SQL + rows -> prose.
 
@@ -367,11 +425,23 @@ def answer_question(question):
         "rather than guessing or padding.\n"
         "* Mention a caveat ONLY when it changes how the number should be read "
         "(e.g. classification covers a small share of turns).\n"
-        "* No preamble, no markdown headers, no restating the question."
+        "* No preamble, no markdown headers, no restating the question.\n"
+        "* If the question asks what KIND of work the spend went on, or which "
+        "ticket it belongs to, the underlying labels are model guesses that no "
+        "human has ever checked. Give the figures, but open by saying plainly "
+        "that they are not reliable enough to repeat as fact. Do not hedge in "
+        "a footnote -- say it first."
     )
     if err:
         return {"sql": sql, "result": result, "error": err}
-    return {"sql": sql, "result": result, "answer": answer}
+
+    provenance = classify_provenance(sql)
+    note = None
+    if provenance == "inferred":
+        with admin_conn().cursor() as cur:
+            note = reliability_note(cur)
+    return {"sql": sql, "result": result, "answer": answer,
+            "provenance": provenance, "reliability": note}
 
 
 @app.route("/chat")
