@@ -32,6 +32,8 @@ app.secret_key = os.environ.get("UI_SECRET_KEY", secrets.token_hex(32))
 # Templates grey out correlations below this and name the number in the caption,
 # so it comes from queries.py rather than being duplicated as a literal.
 app.jinja_env.globals["correlation_min"] = queries.CORRELATION_MIN
+# Direction is a property of each turn, so the template decides per row.
+app.jinja_env.globals["is_rtl"] = queries.is_rtl
 
 UI_PASSWORD = os.environ["UI_PASSWORD"]
 ADMIN_DSN = os.environ["UI_ADMIN_DSN"]
@@ -146,9 +148,15 @@ def session_view(session_id):
     one behind a toggle a tagger might open."""
     with admin_conn().cursor() as cur:
         detail = queries.session_detail(cur, session_id)
-    if detail is None:
-        return "No such session", 404
-    return render_template("session_view.html", d=detail)
+        if detail is None:
+            return "No such session", 404
+        costs = queries.session_turn_costs(cur, session_id)
+        texts = queries.session_top_turns(cur, session_id,
+                                          [t["raw_id"] for t in costs["top"]])
+        inferred = queries.session_inferred(cur, session_id)
+        all_spend = queries.budget_panel(cur, "all")["total"]
+    return render_template("session_view.html", d=detail, costs=costs,
+                           texts=texts, inf=inferred, all_spend=all_spend)
 
 
 @app.route("/tag/<session_id>", methods=["GET", "POST"])

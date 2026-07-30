@@ -315,6 +315,20 @@ def activity_breakdown(cur, user=None):
     }
 
 
+def _humanise_span(start, end):
+    if not start or not end or end <= start:
+        return None
+    secs = int((end - start).total_seconds())
+    days, rem = divmod(secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {mins:02d}m"
+    return f"{mins}m"
+
+
 def session_detail(cur, session_id):
     cur.execute("""
         select s.session_id, s.account_user, s.started_at, s.updated_at, s.turn_count,
@@ -402,6 +416,9 @@ def session_detail(cur, session_id):
         "hidden_msgs": hidden_msgs, "hidden_agents": hidden_agents,
         "missing_turns": missing_turns,
         "activity": session_activity(cur, session_id),
+        # Wall-clock span, not working time: a session can sit idle overnight
+        # and resume, so this is "first turn to last turn" and nothing more.
+        "duration": _humanise_span(row[2], row[3]),
         "tokens": session_token_breakdown(cur, session_id),
         "tickets": tickets,
     }
@@ -1077,3 +1094,169 @@ def tagging_progress(cur):
     total = cur.fetchone()[0]
     return {"tagged": tagged, "total": total,
             "pct": 100.0 * tagged / total if total else 0}
+
+
+# Hebrew, Arabic and Hebrew-presentation-forms ranges. Direction is detected per
+# TURN, not per session: one conversation routinely mixes a Hebrew prompt with
+# English tool output, and flipping the whole transcript on one Hebrew turn
+# makes the English unreadable.
+_RTL_CHARS = _re.compile(r"[֐-׿؀-ۿ܀-ݏיִ-ﭏ]")
+
+
+def is_rtl(text):
+    """True when a turn is predominantly right-to-left.
+
+    A ratio, not a presence test: an English turn quoting one Hebrew word is
+    still an English turn. 20% of the letters is a deliberate floor -- Hebrew
+    text carries no vowels, so a Hebrew sentence has a high letter density and
+    clears it easily, while an incidental quotation does not.
+    """
+    if not text:
+        return False
+    rtl = len(_RTL_CHARS.findall(text))
+    letters = sum(1 for ch in text if ch.isalpha())
+    return letters > 0 and rtl / letters > 0.2
+
+
+def session_turn_costs(cur, session_id):
+    """Per-turn cost for the sparkline, plus the most expensive turns.
+
+    A 3,033-turn transcript is not read in order, so the session page leads with
+    the turns that cost the most. Both come from one pass over token_counters.
+    """
+    cur.execute(f"""
+        select tc.raw_id, {_cost_sql()} cost,
+               sum(tc.input_tokens), sum(tc.output_tokens),
+               sum(tc.cache_read_tokens), sum(tc.cache_creation_tokens),
+               min(tc.model), min(tc.ts)
+        {REAL_TURNS} and tc.session_id = %(sid)s
+        group by tc.raw_id order by min(tc.ts)
+    """, {"sid": session_id})
+    rows = [{"raw_id": r[0], "cost": float(r[1] or 0), "input": r[2], "output": r[3],
+             "cache_read": r[4], "cache_write": r[5], "model": r[6], "ts": r[7]}
+            for r in cur.fetchall()]
+    if not rows:
+        # Same shape as the populated case. Returning a shorter dict here made
+        # the caller KeyError on the one session type the page most needs to
+        # hold gracefully: the empty one.
+        return {"turns": [], "bars": [], "top": [], "peak": 0, "per_turn": 0,
+                "total": 0, "first": 0, "last": 0, "count": 0}
+
+    for i, r in enumerate(rows, 1):
+        r["n"] = i
+    peak = max(r["cost"] for r in rows) or 1.0
+    total = sum(r["cost"] for r in rows)
+
+    # Bucket into at most 100 bars. 3,033 bars in a 1000-unit viewBox would be
+    # a third of a pixel each; bucketing keeps each bar visible and the spikes
+    # in the right place.
+    n_bars = min(100, len(rows))
+    size = max(1, -(-len(rows) // n_bars))
+    bars = []
+    for i in range(0, len(rows), size):
+        chunk = rows[i:i + size]
+        c = max(r["cost"] for r in chunk)
+        bars.append({"cost": c, "height_pct": 100.0 * c / peak,
+                     "lead": c > peak / 2, "first_turn": chunk[0]["n"]})
+
+    top = sorted(rows, key=lambda r: -r["cost"])[:3]
+    for t in top:
+        t["share"] = 100.0 * t["cost"] / total if total else 0
+    return {"turns": rows, "bars": bars, "top": top, "peak": peak,
+            "per_turn": total / len(rows), "total": total,
+            "first": rows[0]["n"], "last": rows[-1]["n"], "count": len(rows)}
+
+
+def session_top_turns(cur, session_id, raw_ids):
+    """Text for specific turns, cost-ordered by the caller.
+
+    Returns at most one entry per raw_id. Text is truncated hard: the longest
+    captured turn is 313,499 characters, and dumping it would hang the page and
+    bury everything below it.
+    """
+    if not raw_ids:
+        return []
+    cur.execute("""
+        select sm.first_seen_raw_id, sm.role, sm.content, sm.position
+        from session_messages sm
+        where sm.session_id = %(sid)s and sm.agent_id is null
+          and sm.first_seen_raw_id = any(%(ids)s)
+        order by sm.position
+    """, {"sid": session_id, "ids": list(raw_ids)})
+
+    by_raw = {}
+    for raw_id, role, content, position in cur.fetchall():
+        blocks = content.get("content") if isinstance(content, dict) else None
+        if not isinstance(blocks, list):
+            continue
+        parts = []
+        for b in blocks:
+            if isinstance(b, dict) and b.get("type") == "text":
+                t = strip_injected(b.get("text") or "") if role == "user" else (b.get("text") or "")
+                if t:
+                    parts.append(t)
+        text = "\n\n".join(parts)
+        if not text:
+            continue
+        e = by_raw.setdefault(raw_id, {"raw_id": raw_id, "role": role,
+                                       "position": position, "text": "", "chars": 0})
+        e["text"] = (e["text"] + "\n\n" + text).strip()
+        e["chars"] = len(e["text"])
+
+    MAX = 4000
+    for e in by_raw.values():
+        e["rtl"] = is_rtl(e["text"])
+        e["truncated"] = e["chars"] > MAX
+        if e["truncated"]:
+            e["text"] = e["text"][:MAX]
+    return by_raw
+
+
+def session_inferred(cur, session_id):
+    """Everything the models concluded about this session, kept together so the
+    template can frame it as one visually separate block.
+
+    Nothing in here is a fact, and the design gives it a dashed border and the
+    recessed surface for exactly that reason.
+    """
+    cur.execute(f"""
+        with tops as (
+            select wf.worker_name, {_TOP_BUCKET} bucket,
+                   (select max((e->>'confidence')::float)
+                      from jsonb_array_elements(wf.result) e) conf
+            from worker_findings wf
+            where wf.target = 'classification' and wf.session_id = %(sid)s
+        ), ranked as (
+            select worker_name, bucket, count(*) n, avg(conf) conf,
+                   row_number() over (partition by worker_name
+                                      order by (bucket = %(uncl)s), count(*) desc, bucket) rk
+            from tops where bucket is not null group by 1, 2
+        )
+        select worker_name, bucket, conf, n from ranked where rk = 1
+    """, {"sid": session_id, "uncl": GAP_UNCLASSIFIED})
+    activity = [{"worker": w, "label": "keyword" if w == "tool_use_fingerprint" else "llm",
+                 "bucket": b, "conf": float(c or 0), "turns": n}
+                for w, b, c, n in cur.fetchall()]
+    buckets = {a["bucket"] for a in activity if a["bucket"] != GAP_UNCLASSIFIED}
+    disputed = len(activity) > 1 and len(buckets) > 1
+
+    cur.execute("select task_ids from sessions where session_id = %s", (session_id,))
+    row = cur.fetchone()
+    tickets = session_tickets(row[0] if row else None)
+    strong = [c for c in tickets["correlated"] if not c["weak"]]
+    # Show the top five only. Sixteen rows at 0.05 look like sixteen findings;
+    # they are one finding ("nothing matched") rendered sixteen times.
+    shown = tickets["correlated"][:5]
+    noise = tickets["correlated"][5:]
+
+    cur.execute("""select tagged_by, activity_bucket, task_id, notes from session_tags
+                   where session_id = %s order by created_at""", (session_id,))
+    tags = [{"tagged_by": t, "bucket": b, "task_id": k, "notes": n}
+            for t, b, k, n in cur.fetchall()]
+
+    return {"activity": activity, "disputed": disputed,
+            "mentioned": tickets["mentioned"], "correlated": shown,
+            "noise_count": len(noise),
+            "noise_max": max((c["confidence"] for c in noise), default=0),
+            "candidates": len(tickets["correlated"]), "strong": len(strong),
+            "tags": tags}
