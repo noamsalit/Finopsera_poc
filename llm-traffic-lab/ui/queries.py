@@ -1322,13 +1322,20 @@ def tagging_queue(cur, tagger, session_id=None):
         -- Readable sessions first, oldest-first within that. Ordering purely by
         -- date put a session whose entire transcript is "quota" / "#" at the
         -- front of the queue: nothing to judge, so the only correct action is
-        -- to skip, and a queue that opens with unskippable-looking work burns
-        -- the tagger's attention before any real judgement happens. Sessions
-        -- with no reconstructable transcript still appear, just last.
-        order by (exists (select 1 from session_messages m
-                          where m.session_id = s.session_id
-                            and m.agent_id is null and m.role = 'user'
-                            and length(m.content::text) > 400)) desc,
+        -- to skip, and a queue that opens with unjudgeable work burns the
+        -- tagger's attention before any real judgement happens.
+        --
+        -- Readability is the TOTAL text across the session, not the length of
+        -- any single message. The first version tested one user message
+        -- against 400 characters, which on captured traffic is really
+        -- measuring injected system-reminder bulk rather than anything a human
+        -- wrote — so a corpus of genuine, concise prompts scored zero and the
+        -- queue opened on a session with no transcript at all.
+        order by (select coalesce(sum(length(m.content::text)), 0)
+                    from session_messages m
+                   where m.session_id = s.session_id
+                     and m.agent_id is null
+                     and m.role in ('user', 'assistant')) >= 400 desc,
                  s.started_at nulls last
     """, {"who": tagger})
     pending = [r[0] for r in cur.fetchall()]
