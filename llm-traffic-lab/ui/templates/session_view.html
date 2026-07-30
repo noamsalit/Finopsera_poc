@@ -16,7 +16,7 @@
         {% if d.updated %}→ {{ d.updated.strftime('%b %-d, %H:%M') }}{% endif %}
         {% if d.duration %} · {{ d.duration }}{% endif %}</span>
     </div>
-    <h1 style="font-size:30px">{{ costs.count|n }} turn{{ 's' if costs.count != 1 }}</h1>
+    <h1 style="font-size:30px">{{ costs.count|num }} turn{{ 's' if costs.count != 1 }}</h1>
   </div>
   <div style="text-align:right">
     {# No metal below a cent: there is no money here to celebrate, and the
@@ -54,12 +54,12 @@
   </svg>
   <div class="mono t3" style="display:flex;justify-content:space-between;font-size:11px;margin-top:6px">
     <span>turn {{ costs.first }}</span>
-    <span>{{ (costs.count // 2)|n }}</span>
-    <span>{{ costs.last|n }}</span>
+    <span>{{ (costs.count // 2)|num }}</span>
+    <span>{{ costs.last|num }}</span>
   </div>
   <div class="note" style="margin-top:8px">
     Peak turn {{ costs.peak|money }}. Bars are the most expensive turn in each of
-    {{ costs.bars|length }} buckets — at {{ costs.count|n }} turns, one bar each
+    {{ costs.bars|length }} buckets — at {{ costs.count|num }} turns, one bar each
     would be under a pixel wide.
   </div>
 </div>
@@ -68,7 +68,7 @@
 {# ── Most expensive turns ─────────────────────────────────────────────── #}
 <div class="card">
   <h2 style="font-size:17px">Most expensive turns</h2>
-  <div class="sub">A {{ costs.count|n }}-turn transcript is not read in order,
+  <div class="sub">A {{ costs.count|num }}-turn transcript is not read in order,
     so this leads with what the money went on.</div>
 
   <div style="margin-top:18px">
@@ -76,22 +76,22 @@
     {% set txt = texts.get(t.raw_id) %}
     <div class="turn {{ 'turn-lead' if loop.first }}">
       <div class="turn-meta">
-        <span>turn {{ t.n|n }}</span>
+        <span>turn {{ t.n|num }}</span>
         <span>{{ txt.role if txt else 'assistant' }}</span>
         <span>{{ t.model or '—' }}</span>
         <span class="mono" style="color:var(--gold)">{{ t.cost|money }}</span>
         <span>{{ t.share|pct(1) }} of this session</span>
       </div>
       <div class="turn-meta">
-        {% if txt %}<span>{{ txt.chars|n }} chars</span>{% endif %}
-        <span>cache read {{ t.cache_read|n }}</span>
-        <span>output {{ t.output|n }}</span>
+        {% if txt %}<span>{{ txt.chars|num }} chars</span>{% endif %}
+        <span>cache read {{ t.cache_read|num }}</span>
+        <span>output {{ t.output|num }}</span>
       </div>
       {% if txt %}
         <div class="turn-body" {% if txt.rtl %}dir="rtl" lang="he"{% endif %}>{{ txt.text }}</div>
         {% if txt.truncated %}
           <div class="note" style="margin-top:8px">
-            Truncated at 4,000 of {{ txt.chars|n }} characters.
+            Truncated at 4,000 of {{ txt.chars|num }} characters.
           </div>
         {% endif %}
       {% else %}
@@ -159,7 +159,7 @@
       <div style="display:flex;align-items:baseline;gap:10px;padding:6px 0">
         <span style="font-size:12.5px" class="t2">{{ r.name }}</span>
         <span class="mono t3" style="font-size:11px;margin-left:auto;min-width:96px;text-align:right">
-          {{ r.tokens|n }}</span>
+          {{ r.tokens|num }}</span>
         <span class="mono" style="font-size:13px;min-width:62px;text-align:right">{{ r.cost|money }}</span>
       </div>
     {% endfor %}
@@ -170,7 +170,7 @@
         {{ d.tokens.total_cost|money }}</span>
     </div>
     <div class="note" style="margin-top:10px">
-      Priced from proxy-captured token counts on all {{ costs.count|n }} turns.
+      Priced from proxy-captured token counts on all {{ costs.count|num }} turns.
     </div>
   </div>
 

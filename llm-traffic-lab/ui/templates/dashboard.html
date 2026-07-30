@@ -263,7 +263,7 @@
       <td class="t2">{{ r.user_name }}</td>
       <td class="t3 mono" style="font-size:12px">
         {{ r.started.strftime('%b %-d') if r.started else '—' }}</td>
-      <td class="num t2">{{ r.turns|n }}</td>
+      <td class="num t2">{{ r.turns|num }}</td>
       <td class="num" {% if r.lead %}data-metal="gold"{% endif %}
           style="font-size:{{ '15px' if r.lead else '14px' }};
                  font-weight:{{ '600' if r.lead else '400' }};
@@ -293,7 +293,7 @@
 {# ── Tokens are not the bill ──────────────────────────────────────────── #}
 <h2 class="section">Tokens are not the bill</h2>
 <div class="card">
-  <div class="kicker" style="margin-bottom:8px">Volume · {{ tokens.tokens|n }} tokens</div>
+  <div class="kicker" style="margin-bottom:8px">Volume · {{ tokens.tokens|num }} tokens</div>
   {# Flat --line for every segment: the point of this strip is its SHAPE, and
      colouring it would invite reading the colours as categories. #}
   <div style="display:flex;height:34px;border-radius:5px;overflow:hidden;gap:2px">
@@ -324,7 +324,7 @@
   </div>
 
   <div class="note" style="margin-top:14px">
-    Input: {{ tokens.input.tokens|n }} tokens · {{ tokens.input.cost|money }} —
+    Input: {{ tokens.input.tokens|num }} tokens · {{ tokens.input.cost|money }} —
     {{ tokens.input.vol_pct|pct }} of volume, bills at full rate.
     Cache reads are {{ tokens.rows[0].vol_pct|pct(1) }} of volume but
     {{ tokens.rows[0].cost_pct|pct(0) }} of cost.
@@ -337,7 +337,7 @@
   <div>
     <div data-metal="green" class="mono" style="font-size:30px;font-weight:600">{{ trust.billing_pct|pct(0) }}</div>
     <div style="font-size:12.5px" class="t2">Billing coverage</div>
-    <div class="note" style="margin-top:6px">All {{ trust.turns|n }} turns priced from
+    <div class="note" style="margin-top:6px">All {{ trust.turns|num }} turns priced from
       proxy-captured token counts. Measured, not inferred.</div>
   </div>
   <div>

@@ -374,6 +374,18 @@ def _pct(v, places=None):
     return ("{:.2f}%" if v < 1 else "{:.1f}%").format(v)
 
 
+@app.template_filter("num")
+def fmt_exact(v):
+    """Comma-grouped, exact. Used wherever the figure IS the evidence.
+
+    The abbreviating filter below is fine for prose, but "3.03k turns" in a
+    table beside a dollar amount reads as an estimate, and the whole design
+    rests on measured figures looking measured. The handover specifies exact
+    counts throughout -- 3,033 turns, 1,073,732,915 tokens.
+    """
+    return "—" if v is None else "{:,}".format(int(v))
+
+
 @app.template_filter("n")
 def fmt_num(v):
     if v is None:
