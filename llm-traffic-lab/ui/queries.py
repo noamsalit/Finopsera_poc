@@ -1502,3 +1502,170 @@ def daily_spend(cur, scope):
             "total": total, "count": len(rows), "active": active,
             "avg": avg, "avg_pct": 100.0 * avg / peak if peak else 0,
             "avg_active": total / max(1, active)}
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Engineer-centric metrics ("AI-era DORA"). Consumed by the parallel UI on
+# 8092; the spend UI does not use these.
+#
+# THE LIMITATION, STATED ONCE HERE SO EVERY CALLER INHERITS IT: we have no
+# outcome data. DORA measures deployments and failures -- events with a
+# definite result. We observe conversations. Nothing in this schema says
+# whether a PR merged, a ticket closed, or an incident actually resolved.
+#
+# So "cost per task" below is cost per ticket TOUCHED, not per ticket
+# delivered, and throughput counts tickets worked rather than shipped. Both are
+# honest activity measures and neither is a delivery measure. Closing that gap
+# needs Jira transitions and Git history joined in (FHP-44/45). Every figure
+# these functions return is labelled accordingly in the UI.
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Buckets that count as building versus fixing, for the rework ratio. research,
+# planning_design and operations are neither -- folding them in either
+# direction would move the number without meaning anything.
+BUILD_BUCKETS = ("development",)
+FIX_BUCKETS = ("debugging",)
+
+
+def _people_base(where, params):
+    """Shared CTE: one row per session with cost, ticket and owner."""
+    return f"""
+        with per_session as (
+            select s.session_id, s.account_user, s.started_at, s.turn_count,
+                   s.task_ids, coalesce({_cost_sql()}, 0) cost
+            from sessions s
+            left join token_counters tc on tc.session_id = s.session_id
+            left join raw_data r on r.id = tc.raw_id
+                                and split_part(r.path, '?', 1) = '/v1/messages'
+            where true {where}
+            group by 1,2,3,4,5
+        ),
+        buckets as (
+            select s.account_user,
+                   (select e->>'bucket' from jsonb_array_elements(wf.result) e
+                     order by (e->>'confidence')::float desc limit 1) bucket,
+                   count(*) n
+            from worker_findings wf
+            join sessions s on s.session_id = wf.session_id
+            where wf.worker_name = 'tool_use_fingerprint'
+              and wf.target = 'classification' {where}
+            group by 1,2
+        )
+    """
+
+
+def people_metrics(cur, scope):
+    """Per-person metrics, plus the org roll-up.
+
+    Ordered by cost because that is the axis someone acts on, but the metrics
+    themselves are deliberately RATIOS -- a person who spends more is not
+    thereby worse, and a table sorted by spend with only spend on it invites
+    exactly that reading.
+    """
+    where, params = scope_clause(scope)
+    cur.execute(_people_base(where, params) + """
+        select p.account_user,
+               coalesce(an.display_name, p.account_user) name,
+               coalesce(an.kind, 'subscription') kind,
+               coalesce(an.role, '') role,
+               count(*) sessions,
+               sum(p.cost) cost,
+               count(distinct d.ticket) tickets,
+               sum(p.cost) filter (where d.ticket is not null) attributed_cost,
+               count(*) filter (where d.ticket is not null) ticketed_sessions,
+               count(distinct p.started_at::date) active_days,
+               coalesce(avg(p.turn_count), 0) avg_turns,
+               (select coalesce(sum(n),0) from buckets b
+                 where b.account_user = p.account_user and b.bucket = any(%(fix)s)) fix_n,
+               (select coalesce(sum(n),0) from buckets b
+                 where b.account_user = p.account_user
+                   and b.bucket = any(%(build)s || %(fix)s)) buildfix_n
+        from per_session p
+        left join account_names an on an.account_user = p.account_user
+        left join lateral (
+            select (jsonb_array_elements(coalesce(p.task_ids->'ticket_correlator_llm','[]'))->>'ticket_id') ticket
+            limit 1
+        ) d on true
+        group by 1,2,3,4
+        order by 6 desc
+    """, dict(params, fix=list(FIX_BUCKETS), build=list(BUILD_BUCKETS)))
+
+    rows = []
+    for (acct, name, kind, role, sessions, cost, tickets, attr_cost,
+         ticketed, days, avg_turns, fix_n, buildfix_n) in cur.fetchall():
+        # Postgres sum() over a count returns numeric, which psycopg maps to
+        # Decimal. Mixing that with float ratios raises TypeError rather than
+        # coercing, so every aggregate is normalised at the boundary here
+        # instead of being guarded at each use.
+        cost = float(cost or 0)
+        attr_cost = float(attr_cost or 0)
+        fix_n = int(fix_n or 0)
+        buildfix_n = int(buildfix_n or 0)
+        tickets = int(tickets or 0)
+        sessions = int(sessions or 0)
+        ticketed = int(ticketed or 0)
+        days = int(days or 0)
+        weeks = max(1.0, (days or 1) / 5.0)   # working weeks, not calendar
+        rows.append({
+            "account": acct, "name": name, "kind": kind, "role": role,
+            "sessions": sessions, "cost": cost,
+            "cost_per_session": cost / sessions if sessions else 0,
+            "tickets": tickets,
+            # Cost per ticket uses only ATTRIBUTED spend. Dividing total spend
+            # by tickets would load unattributed work onto the tickets that
+            # happen to have been matched, inflating the figure by however bad
+            # attribution coverage is -- which is the one thing it must not do.
+            "cost_per_ticket": (attr_cost / tickets) if tickets else None,
+            "attributed_cost": attr_cost,
+            "attribution_pct": 100.0 * ticketed / sessions if sessions else 0,
+            "throughput": tickets / weeks,
+            "active_days": days, "avg_turns": float(avg_turns or 0),
+            "rework": (100.0 * fix_n / buildfix_n) if buildfix_n else None,
+            "rework_basis": buildfix_n,
+        })
+
+    total = sum(r["cost"] for r in rows) or 1.0
+    auto = sum(r["cost"] for r in rows if r["kind"] == "autonomous")
+    all_fix = sum(r["rework"] * r["rework_basis"] for r in rows if r["rework"] is not None)
+    all_basis = sum(r["rework_basis"] for r in rows)
+    all_tickets = sum(r["tickets"] for r in rows)
+    all_attr = sum(r["attributed_cost"] for r in rows)
+    for r in rows:
+        r["cost_share"] = 100.0 * r["cost"] / total
+
+    return {
+        "people": rows,
+        "org": {
+            "cost": total,
+            "autonomy": 100.0 * auto / total,
+            "autonomous_cost": auto, "human_cost": total - auto,
+            "rework": (all_fix / all_basis) if all_basis else None,
+            "tickets": all_tickets,
+            "cost_per_ticket": (all_attr / all_tickets) if all_tickets else None,
+            "attributed_pct": 100.0 * all_attr / total,
+            "people": len(rows),
+            "humans": sum(1 for r in rows if r["kind"] == "subscription"),
+            "agents": sum(1 for r in rows if r["kind"] == "autonomous"),
+        },
+    }
+
+
+def person_activity(cur, scope, account):
+    """Activity mix for one person, as shares of their classified turns."""
+    where, params = scope_clause(scope)
+    cur.execute(f"""
+        select (select e->>'bucket' from jsonb_array_elements(wf.result) e
+                 order by (e->>'confidence')::float desc limit 1) bucket, count(*)
+        from worker_findings wf
+        join sessions s on s.session_id = wf.session_id
+        where wf.worker_name = 'tool_use_fingerprint'
+          and wf.target = 'classification'
+          and s.account_user = %(acct)s {where}
+        group by 1 order by 2 desc
+    """, dict(params, acct=account))
+    rows = [{"bucket": b or GAP_UNCLASSIFIED, "n": n} for b, n in cur.fetchall()]
+    total = sum(r["n"] for r in rows) or 1
+    for r in rows:
+        r["pct"] = 100.0 * r["n"] / total
+        r["label"] = r["bucket"].replace("_", " ")
+    return rows

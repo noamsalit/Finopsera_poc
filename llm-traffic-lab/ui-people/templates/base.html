@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Engineering · FinopsEra{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem('finops-theme');
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  })();
+</script>
+<style>
+  /* Metric cells: one shape reused across the org row and the people table, so
+     a figure means the same thing wherever it appears. */
+  .metric { display:flex; flex-direction:column; gap:4px }
+  .metric .v { font-family:var(--font-heading); font-size:38px; font-weight:500;
+               line-height:1; letter-spacing:-.02em }
+  .metric .l { font-size:12.5px; color:var(--text-2) }
+  .metric .n { font-size:11.5px; color:var(--text-3) }
+  /* A ratio with no denominator worth trusting is greyed rather than hidden:
+     the reader needs to know the metric exists and is not yet measurable. */
+  .thin { color:var(--text-3) !important }
+  .barmini { height:6px; border-radius:3px; background:var(--surface-2); overflow:hidden }
+  .barmini > div { height:100%; border-radius:3px }
+</style>
+{% block head %}{% endblock %}
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-row">
+    <div style="display:flex;align-items:baseline;gap:9px;flex-wrap:wrap">
+      <span class="brand" data-metal="gold">FinopsEra</span>
+      <span class="tagline">Engineering view · how the team works with AI</span>
+    </div>
+    <nav class="tabs">
+      <a class="tab" href="{{ url_for('people') }}" aria-current="page">People &amp; agents</a>
+      <a class="tab" href="http://localhost:8091/" title="The spend-centric view, running in parallel">Spend view ↗</a>
+    </nav>
+    <button class="btn-theme" id="theme-toggle" type="button">LIGHT</button>
+    {% if demo_available() %}
+      <a class="btn" style="font-size:11px;padding:4px 9px"
+         href="{{ url_for('set_corpus', name='live' if use_demo() else 'demo') }}">
+        {{ 'DEMO' if use_demo() else 'LIVE' }}</a>
+    {% endif %}
+    <span class="note"><a href="{{ url_for('logout') }}">log out</a></span>
+  </div>
+  {% block topbar_row2 %}{% endblock %}
+</div>
+
+{% if use_demo() %}
+<div style="background:var(--warn);color:#1a1205;text-align:center;font-size:12px;
+            padding:5px 12px;font-weight:600">
+  DEMO CORPUS — generated data, not captured traffic.
+  <a href="{{ url_for('set_corpus', name='live') }}" style="color:#1a1205">switch to live</a>
+</div>
+{% endif %}
+
+{% block body %}{% endblock %}
+
+<script>
+  (function () {
+    var btn = document.getElementById('theme-toggle'), root = document.documentElement;
+    function cur() {
+      return root.dataset.theme ||
+        (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+    }
+    function paint() { btn.textContent = cur() === 'light' ? 'DARK' : 'LIGHT'; }
+    btn.addEventListener('click', function () {
+      var n = cur() === 'light' ? 'dark' : 'light';
+      root.dataset.theme = n;
+      try { localStorage.setItem('finops-theme', n); } catch (e) {}
+      paint();
+    });
+    paint();
+  })();
+</script>
+</body>
+</html>

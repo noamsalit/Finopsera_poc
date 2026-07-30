@@ -1,6 +1,22 @@
 # docker-compose.ui.yml -- Finops UI.
 # See docs/superpowers/specs/2026-07-28-finops-ui-design.md.
 services:
+  finops-people:
+    build:
+      context: .
+      dockerfile: ui-people/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - UI_ADMIN_DSN=host=postgres port=5432 dbname=finops user=finops_admin password=finops_admin_dev connect_timeout=3
+      - UI_DEMO_DSN=host=postgres port=5432 dbname=finops_demo user=finops_admin password=finops_admin_dev connect_timeout=3
+    # 127.0.0.1 only, exactly like the spend UI: the tunnel stays the boundary.
+    ports:
+      - "127.0.0.1:8092:8092"
+    networks:
+      - finops-net
+
   finops-ui:
     build:
       context: .

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · FinopsEra Hub</title>
+{# Standalone rather than extending base.html: the shell carries the nav, the
+   theme toggle and the log-out link, none of which mean anything to someone
+   who is not signed in yet. It shares the stylesheet, so it is the same design
+   without inheriting a chrome that would only be half-functional. #}
+<link rel="stylesheet" href="{{ url_for('static', filename='fonts.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem('finops-theme');
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+    } catch (e) {}
+  })();
+</script>
+<style>
+  body { display: grid; place-items: center; min-height: 100vh; padding-bottom: 0; }
+</style>
+</head>
+<body>
+<form method="post" class="card" style="width:360px;padding:30px 32px">
+  <div style="margin-bottom:4px">
+    <span class="brand" data-metal="gold" style="font-size:19px">FinopsEra Hub</span>
+  </div>
+  <div class="tagline" style="margin-bottom:22px">Control your AI spend | Plan your AI growth</div>
+
+  <label for="tagger" class="kicker" style="display:block;margin-bottom:6px">Your name</label>
+  <input id="tagger" name="tagger" placeholder="e.g. noam" autofocus autocomplete="username"
+         style="width:100%">
+
+  <label for="password" class="kicker" style="display:block;margin:16px 0 6px">Password</label>
+  <input id="password" name="password" type="password" required autocomplete="current-password"
+         style="width:100%">
+
+  <button class="btn btn-gold" type="submit"
+          style="width:100%;margin-top:22px;padding:10px;font-size:13px">Sign in</button>
+
+  {% if error %}
+    <div class="warn-box" style="margin-top:14px;font-size:12.5px">{{ error }}</div>
+  {% endif %}
+
+  <div class="note" style="margin-top:18px;line-height:1.6">
+    Internal tool, reachable over an SSH tunnel only. Your name is recorded
+    against anything you tag, so two people tagging the same session stay
+    distinguishable.
+  </div>
+</form>
+</body>
+</html>
