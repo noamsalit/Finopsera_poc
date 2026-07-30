@@ -32,27 +32,23 @@
   <h2 style="font-size:17px">Spent</h2>
   <div class="sub">{{ budget.range_label }}</div>
 
-  {# Three equal columns so the row is symmetric about its centre: the two
-     flanking figures share one size and the budget takes the old hero size in
-     the middle. Baseline-aligned, not centred vertically -- figures of
-     different sizes look wrong unless they sit on a common baseline. #}
-  <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px;
+  {# Four equal columns, all one size and one colour: they are four readings of
+     the same measured quantity, so ranking them by size would imply a hierarchy
+     that is not there. Outer columns align to the card edges and the inner two
+     centre, so the row stays symmetric about its middle. Baseline-aligned. #}
+  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:20px;
               align-items:baseline;margin-top:22px">
-    <div style="text-align:left">
-      <div data-metal="gold" style="font-family:var(--font-heading);font-size:52px;
-           line-height:.95;font-weight:500;letter-spacing:-.03em">{{ budget.total|money }}</div>
-      <div class="t3" style="font-size:12px;margin-top:6px">spent</div>
-    </div>
-    <div style="text-align:center">
-      <div data-metal="green" style="font-family:var(--font-heading);font-size:86px;
-           line-height:.9;font-weight:500;letter-spacing:-.03em">{{ budget.budget|money }}</div>
-      <div class="t3" style="font-size:12px;margin-top:6px">monthly budget</div>
-    </div>
-    <div style="text-align:right">
-      <div data-metal="gold" style="font-family:var(--font-heading);font-size:52px;
-           line-height:.95;font-weight:500;letter-spacing:-.03em">{{ budget.pct_used|pct }}</div>
-      <div class="t3" style="font-size:12px;margin-top:6px">of budget used</div>
-    </div>
+    {% for f in [
+        {'value': budget.budget|money,    'label': 'Monthly budget', 'align': 'left'},
+        {'value': budget.total|money,     'label': 'Spent',          'align': 'center'},
+        {'value': budget.remaining|money, 'label': 'Left',           'align': 'center'},
+        {'value': budget.pct_used|pct,    'label': 'Budget used',    'align': 'right'}] %}
+      <div style="text-align:{{ f.align }}">
+        <div data-metal="green" style="font-family:var(--font-heading);font-size:52px;
+             line-height:.95;font-weight:500;letter-spacing:-.03em">{{ f.value }}</div>
+        <div class="t3" style="font-size:12px;margin-top:6px">{{ f.label }}</div>
+      </div>
+    {% endfor %}
   </div>
 
   {% if daily %}
