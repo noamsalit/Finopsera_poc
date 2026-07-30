@@ -50,7 +50,21 @@ DEMO_DSN = os.environ.get("UI_DEMO_DSN", "")
 
 
 def use_demo():
-    return bool(DEMO_DSN) and session.get("corpus") == "demo"
+    """Demo is the DEFAULT when a demo database is configured.
+
+    The live corpus is 79 sessions of one team's real traffic; the demo is 12
+    personas and six weeks, which is what the product looks like in use. A
+    visitor landing on the live one sees an empty-looking tool and draws the
+    wrong conclusion about the product rather than about the data.
+
+    Safe to default to only because the banner is unmissable and sits on every
+    page — the risk of a demo default is someone mistaking generated figures
+    for real ones, and that is a labelling problem, not a routing one. Explicit
+    "live" in the session always wins.
+    """
+    if not DEMO_DSN:
+        return False
+    return session.get("corpus", "demo") != "live"
 
 
 def admin_conn():
