@@ -29,23 +29,29 @@
 
 {# ── Lead: spend against budget ───────────────────────────────────────── #}
 <div class="card card-lead" style="margin-top:30px">
-  <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:32px;flex-wrap:wrap">
-    <div>
-      <div style="display:flex;align-items:baseline;gap:10px;margin-bottom:10px">
-        <span style="font-size:13px" class="t2">Spent</span>
-        <span class="mono t3" style="font-size:11.5px;letter-spacing:.04em">{{ budget.range_label }}</span>
-      </div>
-      <div style="display:flex;align-items:baseline;gap:14px;flex-wrap:wrap">
-        <span data-metal="gold" style="font-family:var(--font-heading);font-size:86px;
-              line-height:.9;font-weight:500;letter-spacing:-.03em">{{ budget.total|money }}</span>
-        <span class="t3" style="font-family:var(--font-heading);font-size:30px">of {{ budget.budget|money }}</span>
-      </div>
+  <h2 style="font-size:17px">Spent</h2>
+  <div class="sub">{{ budget.range_label }}</div>
+
+  {# Three equal columns so the row is symmetric about its centre: the two
+     flanking figures share one size and the budget takes the old hero size in
+     the middle. Baseline-aligned, not centred vertically -- figures of
+     different sizes look wrong unless they sit on a common baseline. #}
+  <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:24px;
+              align-items:baseline;margin-top:22px">
+    <div style="text-align:left">
+      <div data-metal="gold" style="font-family:var(--font-heading);font-size:52px;
+           line-height:.95;font-weight:500;letter-spacing:-.03em">{{ budget.total|money }}</div>
+      <div class="t3" style="font-size:12px;margin-top:6px">spent</div>
     </div>
-    <div style="display:flex;gap:38px;flex-wrap:wrap">
-      <div>
-        <div data-metal="green" class="mono" style="font-size:34px;font-weight:600">{{ budget.pct_used|pct }}</div>
-        <div class="t3" style="font-size:12px;margin-top:4px">of budget used</div>
-      </div>
+    <div style="text-align:center">
+      <div data-metal="green" style="font-family:var(--font-heading);font-size:86px;
+           line-height:.9;font-weight:500;letter-spacing:-.03em">{{ budget.budget|money }}</div>
+      <div class="t3" style="font-size:12px;margin-top:6px">monthly budget</div>
+    </div>
+    <div style="text-align:right">
+      <div data-metal="gold" style="font-family:var(--font-heading);font-size:52px;
+           line-height:.95;font-weight:500;letter-spacing:-.03em">{{ budget.pct_used|pct }}</div>
+      <div class="t3" style="font-size:12px;margin-top:6px">of budget used</div>
     </div>
   </div>
 
