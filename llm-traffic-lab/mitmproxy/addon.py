@@ -26,6 +26,15 @@ import ingest_client
 
 HOST_FILTER = os.environ.get("HOST_FILTER", "")  # empty = use the built-in Claude-host allowlist below
 REDACT = os.environ.get("REDACT_SECRETS", "true").lower() != "false"
+# Mirror the ingest API's MAX_BODY_BYTES gate (ingest-api/server.py): the
+# server 413-rejects any record whose POST body exceeds this, so shipping an
+# over-size record only buffers it to the local jsonl fallback forever (there
+# is no replay path). In practice the entire over-size population is Claude
+# Code auto-update binaries pulled from downloads.claude.ai (~1GB each),
+# captured only because they ride on a claude.ai host. Dropping them at the
+# source keeps the fallback to real API traffic. Default matches the server's
+# 5MB; override with MAX_CAPTURE_BYTES if the server's limit changes.
+MAX_CAPTURE_BYTES = int(os.environ.get("MAX_CAPTURE_BYTES", str(5 * 1024 * 1024)))
 
 SENSITIVE = {"authorization", "x-api-key", "cookie", "set-cookie", "anthropic-auth-token"}
 # Local mode sees every process's traffic on this machine; this allowlist
@@ -92,6 +101,13 @@ def response(flow: http.HTTPFlow) -> None:
         if HOST_FILTER not in host:
             return
     elif not any(h in host for h in CLAUDE_HOSTS):
+        return
+
+    # Skip records the ingest API would 413-reject anyway (see MAX_CAPTURE_BYTES).
+    # Checked on raw bytes before building/serializing the record, so a ~1GB
+    # binary download is dropped cheaply rather than parsed and shipped.
+    if len(flow.request.raw_content or b"") > MAX_CAPTURE_BYTES \
+            or len(flow.response.raw_content or b"") > MAX_CAPTURE_BYTES:
         return
 
     content_type = flow.response.headers.get("content-type", "")

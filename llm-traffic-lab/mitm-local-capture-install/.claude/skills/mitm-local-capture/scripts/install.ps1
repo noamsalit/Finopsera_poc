@@ -153,13 +153,26 @@ function Register-Persistence {
 
     $startScript = Join-Path $InstallDir "start-capture.ps1"
     $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -File `"$startScript`""
+    # AtLogOn covers boot/reboot (a logon fires). The Power-Troubleshooter
+    # event trigger covers resume-from-sleep/hibernate, which does NOT fire a
+    # logon event -- without it, capture stays dead after the first sleep until
+    # the next actual logon. MultipleInstances=IgnoreNew (default) means the
+    # resume trigger is a no-op when capture is already running.
     $trigger = New-ScheduledTaskTrigger -AtLogOn
-    $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $resumeCls = Get-CimClass -Namespace Root/Microsoft/Windows/TaskScheduler -ClassName MSFT_TaskEventTrigger
+    $resumeTrigger = New-CimInstance -CimClass $resumeCls -ClientOnly
+    $resumeTrigger.Enabled = $true
+    $resumeTrigger.Subscription = "<QueryList><Query Id='0' Path='System'><Select Path='System'>*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and (EventID=1)]]</Select></Query></QueryList>"
+    # -AllowStartIfOnBatteries / -DontStopIfGoingOnBatteries: New-ScheduledTaskSettingsSet
+    # defaults BOTH battery guards ON, which silently stops capture the moment a
+    # laptop unplugs and blocks it from restarting until back on AC. A background
+    # capture service must ignore power state.
+    $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -RunLevel Highest -LogonType Interactive
 
     try {
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal | Out-Null
-        Write-Host "Registered Scheduled Task '$TaskName' (AtLogOn, highest privileges, auto-restart)."
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($trigger, $resumeTrigger) -Settings $settings -Principal $principal | Out-Null
+        Write-Host "Registered Scheduled Task '$TaskName' (AtLogOn + resume-from-sleep, highest privileges, auto-restart, battery-immune)."
     } catch {
         if ($_.Exception.Message -match "Access is denied") {
             Write-Host "Registering the Scheduled Task needs admin rights -- relaunching elevated (approve the UAC prompt)..."
