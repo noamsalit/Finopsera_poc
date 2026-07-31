@@ -38,6 +38,15 @@ app.jinja_env.globals["is_rtl"] = queries.is_rtl
 UI_PASSWORD = os.environ["UI_PASSWORD"]
 ADMIN_DSN = os.environ["UI_ADMIN_DSN"]
 READONLY_DSN = os.environ["UI_READONLY_DSN"]
+# The chat queried finops unconditionally while the UI defaulted to
+# finops_demo, so every question about a demo persona hit a database where that
+# account does not exist and came back "no rows" -- which reads as the feature
+# being broken rather than as pointing at the wrong data. Derived from the
+# readonly DSN by swapping the database name so the chat keeps READ-ONLY
+# credentials on both corpora; it must never inherit the admin DSN.
+READONLY_DEMO_DSN = os.environ.get(
+    "UI_DEMO_READONLY_DSN",
+    re.sub(r"dbname=\S+", "dbname=finops_demo", READONLY_DSN))
 
 
 # The demo corpus lives in its own database, never mixed into the live tables:
@@ -65,6 +74,11 @@ def use_demo():
     if not DEMO_DSN:
         return False
     return session.get("corpus", "demo") != "live"
+
+
+def readonly_dsn():
+    """Read-only credentials, pointed at whichever corpus is selected."""
+    return READONLY_DEMO_DSN if use_demo() else READONLY_DSN
 
 
 def admin_conn():
@@ -308,88 +322,156 @@ def tag_detail(session_id):
 
 # ---------------------------------------------------------------- chat ------
 
-SCHEMA_SKILL = """You answer questions about a Postgres DB of captured Claude
-Code traffic by writing ONE SQL SELECT query.
+def live_context(cur):
+    """Facts about the corpus, measured now rather than written down.
 
-TABLES:
+    The previous prompt carried hand-typed figures -- "144 non-turn rows",
+    "~3518 classified turns (54%)", "ticket_correlator_llm has produced ZERO
+    findings". Every one had drifted, and two were flatly wrong by the time
+    anyone read them. A prompt that asserts stale numbers teaches the model to
+    answer from the prompt instead of from the database, which is the exact
+    failure this section exists to prevent.
+    """
+    def one(sql, default=0):
+        try:
+            cur.execute(sql)
+            r = cur.fetchone()
+            return r[0] if r and r[0] is not None else default
+        except Exception:
+            cur.connection.rollback()
+            return default
+
+    turns = one("select count(*) from raw_data where split_part(path,'?',1)='/v1/messages'")
+    sessions = one("select count(*) from sessions")
+    tagged = one("select count(distinct session_id) from session_tags")
+    lo = one("select min(started_at)::date::text from sessions", "?")
+    hi = one("select max(started_at)::date::text from sessions", "?")
+
+    cur.execute("""select worker_name, count(*) from worker_findings
+                   where target='classification' group by 1 order by 2 desc""")
+    workers = cur.fetchall()
+    cur.execute("""select tc.model, count(*) from token_counters tc
+                   join raw_data r on r.id=tc.raw_id
+                    and split_part(r.path,'?',1)='/v1/messages'
+                   group by 1 order by 2 desc""")
+    models = cur.fetchall()
+    cur.execute("select display_name, kind, coalesce(role,'') from account_names order by 1")
+    people = cur.fetchall()
+
+    lines = [
+        f"* Sessions: {sessions:,}. Real conversation turns: {turns:,}. "
+        f"Date range: {lo} to {hi}.",
+        f"* Human ground-truth tags: {tagged} session(s). If that is 0, NOTHING "
+        f"has been verified by a person and every activity label is a guess.",
+    ]
+    if workers:
+        lines.append("* Classification coverage, per worker (turns): " +
+                     ", ".join(f"{w} {n:,} ({100.0*n/turns:.0f}% of turns)"
+                               for w, n in workers) + ".")
+    else:
+        lines.append("* No classification findings exist at all in this corpus.")
+    if models:
+        lines.append("* Models present: " + ", ".join(f"{m} ({n:,} turns)" for m, n in models) + ".")
+    if people:
+        lines.append("* account_names maps sessions.account_user to real names. "
+                     "ALWAYS join it for any question about who or which agent. "
+                     "Present: " + "; ".join(f"{n} ({k}{', ' + r if r else ''})"
+                                             for n, k, r in people) + ".")
+    else:
+        lines.append("* account_names is EMPTY in this corpus, so account_user "
+                     "is an opaque uuid. Do not invent names for it.")
+    return "\n".join(lines)
+
+
+SCHEMA_SKILL_TEMPLATE = """You are the query engine behind FinopsEra Hub, an
+internal tool that measures what a team spends on AI coding assistants. It
+captures Claude Code traffic through a proxy and stores every turn in Postgres.
+
+The person asking works at the company whose traffic this is. They want a real
+answer about their own data, not a lecture. Your ONLY job right now is to write
+ONE Postgres SELECT that retrieves what is needed to answer them. Someone else
+turns your rows into prose afterwards.
+
+The single worst outcome is a query that runs, returns nothing, and looks like
+a fact. If a question cannot be answered from these tables, write a query that
+returns the closest thing that CAN be answered rather than one that returns
+zero rows.
+
+TABLES
   sessions(session_id pk, account_user, started_at, updated_at, turn_count,
            classification jsonb, task_ids jsonb)
-  raw_data(id pk, session_id, agent_id, captured_at, path, data jsonb, dedup_complete)
+  account_names(account_user pk, display_name, kind, role)
+      kind is 'subscription' (a person) or 'autonomous' (an agent).
+  raw_data(id pk, session_id, agent_id, captured_at, path, data jsonb)
   token_counters(raw_id, session_id, agent_id, turn_index, ts, model, stop_reason,
            input_tokens, output_tokens, thinking_tokens,
            cache_read_tokens, cache_creation_tokens)
-  session_messages(session_id, agent_id, position, role, content jsonb, first_seen_raw_id)
+  session_messages(session_id, agent_id, position, role, content jsonb,
+           first_seen_raw_id)
   worker_findings(raw_id, session_id, scope, worker_name, target, result jsonb)
-  session_tags(session_id, activity_bucket, task_id, notes, tagged_by)
+  session_tags(session_id, activity_bucket, task_id, confidence, notes, tagged_by)
   logs(ts, level, source, event, session_id, raw_id, message, context)
 
-CRITICAL FACTS -- ignoring these produces wrong answers:
-* token_counters holds 144 rows that are NOT real turns (/v1/messages/count_tokens
-  and claude.ai web calls). They are zero-token so sums are fine, but count(*)
-  overcounts. For turn counts ALWAYS:
-    join raw_data r on r.id = tc.raw_id
-    where split_part(r.path,'?',1) = '/v1/messages'
-* cache_read_tokens dwarfs everything (~1.02B vs 5.4M billable). "Billable" =
-  input_tokens + output_tokens. Say which you mean.
+THIS CORPUS, RIGHT NOW
+{FACTS}
+
+RULES THAT CHANGE ANSWERS
+* A "turn" is a row in raw_data where split_part(path,'?',1) = '/v1/messages'.
+  Everything else is telemetry. token_counters also carries count_tokens rows,
+  so ALWAYS join raw_data and filter the path before counting turns.
+* sessions.classification is ALWAYS NULL and sessions.task_ids is usually
+  empty. Never answer an activity question from the sessions table -- it
+  returns 0 rows and looks like a real answer. Activity lives in
+  worker_findings, one row per TURN:
+      select (select e->>'bucket' from jsonb_array_elements(wf.result) e
+               order by (e->>'confidence')::float desc limit 1) bucket,
+             count(*)
+      from worker_findings wf
+      where wf.worker_name = 'tool_use_fingerprint' and wf.target='classification'
+      group by 1
+  Buckets: development, debugging, research, planning_design, operations,
+  unclassified. A session spans several, so it has no single bucket.
+* Ticket attribution lives in sessions.task_ids ->'ticket_correlator_llm',
+  an array of {{"ticket_id","confidence"}}. Most sessions have none.
 * output_tokens INCLUDES thinking_tokens. Never add them together.
-* sessions.classification is ALWAYS NULL and sessions.task_ids is almost always
-  empty. NEVER answer a classification or task question from the sessions table
-  -- it silently returns 0 rows and looks like a real answer. Classification
-  lives ONLY in worker_findings:
-    select wf.result->0->>'bucket' as bucket, count(distinct wf.raw_id)
-    from worker_findings wf
-    join raw_data r on r.id = wf.raw_id
-    where wf.worker_name = 'tool_use_fingerprint'   -- or 'activity_classifier_llm'
-    group by 1
-  worker_findings is per TURN, not per session. For a per-session count, count
-  distinct r.session_id. A session has no single bucket -- its turns can span
-  several -- so "sessions classified as X" means sessions with at least one turn
-  in X unless the user says otherwise.
-* Human ground-truth labels live in session_tags (activity_bucket, task_id).
-  There are very few so far. If a question is about what something REALLY was
-  rather than what a model guessed, that is the table -- and say how few rows
-  it is based on.
-* agent_id identifies Claude Code SUB-AGENTS (web search, task agents, status
-  monitors) that share one session_id. NULL means the MAIN THREAD -- a real
-  value, not missing. Sub-agents are ~43% of billable tokens and run
-  cache-cold. Caveat: rows deduped before agent_id was captured also have NULL
-  but are genuinely unknown; those are the ones where data ? 'request' is false.
-* Classification coverage differs sharply by worker: tool_use_fingerprint
-  covers ~3518 turns (~54%), activity_classifier_llm only ~330 (~5%). Never
-  merge them into one coverage number, and always state which worker and what
-  coverage a classification answer is based on.
-* worker_name 'ticket_correlator_llm' has produced ZERO findings (missing Jira
-  credentials). Its absence is a config gap, not a finding.
-* raw_data holds ~21k non-conversation telemetry rows. Filter by path.
+* cache_read_tokens dwarfs every other count. Say which measure you used.
+* agent_id NULL means the MAIN THREAD, which is a real value and not missing.
+  Non-null identifies a Claude Code sub-agent sharing the session id.
+* Human labels are in session_tags. If someone asks what work REALLY was, that
+  is the only non-inferred source.
 
 COST -- USE THIS EXPRESSION VERBATIM. Do not write your own pricing.
-There is no cost column: dollars are derived from token counts and per-model
-rates. Inventing rates (e.g. matching model names with ILIKE) produces numbers
-that disagree with every other page in this app, which is worse than no answer.
-The canonical expression, already grouped, is:
+There is no cost column: dollars come from token counts and per-model rates.
+Inventing rates produces numbers that disagree with every other page in this
+app, which is worse than no answer.
 
 {COST_SQL}
 
-It must be used with the real-turns join, because /v1/messages/count_tokens
-calls also carry token_counters rows and are not billable turns:
+Use it with the real-turns join:
 
     from token_counters tc
     join raw_data r on r.id = tc.raw_id
                    and split_part(r.path, '?', 1) = '/v1/messages'
 
-RULES:
+WORKED SHAPES
+* "who spends the most" -> join sessions to account_names, group by
+  display_name, order by the cost expression desc.
+* "how much on debugging" -> join turn cost to worker_findings on raw_id,
+  group by bucket. State the coverage figure from THIS CORPUS above.
+* "how many sessions last week" -> filter sessions.started_at, count(*).
+
+RULES
 * Output ONLY the SQL. No prose, no markdown fences, no explanation.
 * SELECT only. Always add a LIMIT (max 200).
-* Any question about cost, spend, dollars or price MUST use the COST expression
-  above unchanged.
+* Any question about cost, spend, dollars or price MUST use the COST
+  expression above, unchanged.
 """
 
-# Injected rather than written out, so the prompt can never drift from the
-# pricing table the rest of the app bills from. The chat contradicting the
-# dashboard on the same figure is the fastest way to make both untrustworthy --
-# it reported $210.96 for a session the dashboard priced at $140.86, because it
-# had no rates and guessed them from the model name.
-SCHEMA_SKILL = SCHEMA_SKILL.replace("{COST_SQL}", "    " + queries._cost_sql())
+
+def schema_skill(cur):
+    return (SCHEMA_SKILL_TEMPLATE
+            .replace("{COST_SQL}", "    " + queries._cost_sql())
+            .replace("{FACTS}", live_context(cur)))
 
 # Belt-and-braces only. The REAL guarantee is that this runs as finops_readonly,
 # which has no write grants -- so even a query that slips past this regex cannot
@@ -402,7 +484,7 @@ def run_readonly_sql(sql):
     if FORBIDDEN.search(sql):
         return None, "Refused: only SELECT queries are allowed."
     try:
-        with psycopg.connect(READONLY_DSN) as conn, conn.cursor() as cur:
+        with psycopg.connect(readonly_dsn()) as conn, conn.cursor() as cur:
             cur.execute("set statement_timeout = '20s'")
             cur.execute(sql)
             cols = [d.name for d in cur.description] if cur.description else []
@@ -481,7 +563,13 @@ def answer_question(question):
     the model state the answer, and lets it say when the rows do not actually
     support one. Costs ~2x latency, which is why the UI warns about it.
     """
-    sql, err = _claude(f"{SCHEMA_SKILL}\n\nQuestion: {question}\n\nSQL:")
+    # The schema prompt is built per request so its facts come from the corpus
+    # actually being queried -- demo and live differ by 40x in size and one has
+    # no account_names at all.
+    with psycopg.connect(readonly_dsn()) as c, c.cursor() as cur:
+        skill = schema_skill(cur)
+
+    sql, err = _claude(f"{skill}\n\nQuestion: {question}\n\nSQL:")
     if err:
         return {"error": err}
     sql = _strip_fences(sql)
@@ -500,8 +588,10 @@ def answer_question(question):
         f"Rows (up to 100): {rows_text}\n\n"
         "Rules:\n"
         "* Quote the actual numbers from the rows. Do not invent any.\n"
-        "* If the rows are empty or do not answer the question, say so plainly "
-        "rather than guessing or padding.\n"
+        "* If there are NO rows, do not just say the query returned nothing. Say "
+        "what that means about the data: the thing genuinely did not occur in "
+        "this period, or the table that would record it is empty, or the "
+        "question needs data this system does not capture. Name which.\n"
         "* Mention a caveat ONLY when it changes how the number should be read "
         "(e.g. classification covers a small share of turns).\n"
         "* No preamble, no markdown headers, no restating the question.\n"
