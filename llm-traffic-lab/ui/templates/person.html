@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% set active = 'people' %}
+{% block title %}{{ p.name }} · FinopsEra{% endblock %}
+{% block body %}
+<div class="wrap" style="padding-top:28px;max-width:1000px">
+
+  <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap">
+    <h1 style="font-size:30px">{{ p.name }}</h1>
+    <span class="chip" style="{% if p.kind == 'autonomous' %}border-color:var(--green);color:var(--green){% endif %}">
+      {{ 'agent' if p.kind == 'autonomous' else 'seat' }}</span>
+    {% if p.role %}<span class="note">{{ p.role }}</span>{% endif %}
+    <a class="note" style="margin-left:auto" href="{{ url_for('people', scope=scope) }}">← all people</a>
+  </div>
+
+  <div class="seams" style="grid-template-columns:repeat(4,1fr);margin-top:22px">
+    <div class="metric">
+      <div class="v {{ '' if p.cost_per_ticket else 'thin' }}">{{ p.cost_per_ticket|money }}</div>
+      <div class="l">Cost per task</div>
+      <div class="n">{{ p.tickets }} ticket{{ 's' if p.tickets != 1 }} ·
+        {{ p.attributed_cost|money }} attributed</div>
+    </div>
+    <div class="metric">
+      <div class="v {{ 'warn' if p.rework and p.rework > 40 else '' }}">{{ p.rework|pct(0) }}</div>
+      <div class="l">Rework rate</div>
+      <div class="n">of {{ p.rework_basis|num }} classified build-or-fix turns</div>
+    </div>
+    <div class="metric">
+      <div class="v">{{ '%.1f'|format(p.throughput) }}</div>
+      <div class="l">Tickets / week</div>
+      <div class="n">over {{ p.active_days }} active day{{ 's' if p.active_days != 1 }}</div>
+    </div>
+    <div class="metric">
+      <div class="v">{{ p.cost_per_session|money }}</div>
+      <div class="l">Cost per session</div>
+      <div class="n">{{ p.sessions|num }} sessions ·
+        {{ '%.0f'|format(p.avg_turns) }} turns each on average</div>
+    </div>
+  </div>
+
+  <h2 class="section">What the work was</h2>
+  <div class="card">
+    {% for a in activity %}
+      <div style="display:grid;grid-template-columns:150px 1fr 74px;gap:14px;
+                  align-items:center;padding:6px 0">
+        <span style="font-size:13px" class="{{ 't3' if a.bucket == 'unclassified' }}">{{ a.label }}</span>
+        <div class="barmini" style="height:8px">
+          <div style="width:{{ a.pct }}%;background:{{ 'var(--line)' if a.bucket == 'unclassified'
+                      else 'var(--grad-green)' }}"></div>
+        </div>
+        <span class="mono t3" style="font-size:12px;text-align:right">{{ a.pct|pct(0) }}</span>
+      </div>
+    {% else %}
+      <div class="empty-note">No classified turns for this account.</div>
+    {% endfor %}
+    <div class="note" style="margin-top:12px">
+      Inferred by the deterministic classifier, which no human has checked.
+      Directional only.
+    </div>
+  </div>
+
+  <div class="empty-note" style="margin-top:24px">
+    Every figure on this page counts work <b>started</b>. Nothing here knows
+    whether the work landed.
+  </div>
+</div>
+{% endblock %}

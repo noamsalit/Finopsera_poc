@@ -30,6 +30,8 @@
     <nav class="tabs">
       <a class="tab" href="{{ url_for('dashboard') }}"
          {% if active == 'dash' %}aria-current="page"{% endif %}>Dashboard</a>
+      <a class="tab" href="{{ url_for('people') }}"
+         {% if active == 'people' %}aria-current="page"{% endif %}>People</a>
       <a class="tab" href="{{ url_for('session_latest') }}"
          {% if active == 'session' %}aria-current="page"{% endif %}>Session</a>
       <a class="tab" href="{{ url_for('tag_list') }}"

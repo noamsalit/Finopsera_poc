@@ -154,6 +154,40 @@ def dashboard():
     return render_template("dashboard.html", scope=scope, account=account, **data)
 
 
+@app.route("/people")
+@login_required
+def people():
+    """Engineer-centric view: the same corpus framed around who did the work.
+
+    Merged in from the parallel prototype that ran on 8092. It shares this
+    app's auth, corpus switch and scope handling rather than duplicating them,
+    which is the main reason to fold it in — two apps meant two of everything,
+    and they had already started to drift.
+    """
+    scope = request.args.get("scope") or "all"
+    with admin_conn().cursor() as cur:
+        data = queries.people_metrics(cur, scope)
+        months = queries.available_months(cur)
+        label = queries.scope_summary(cur, scope)
+    return render_template("people.html", scope=scope, months=months,
+                           scope_label=label, **data)
+
+
+@app.route("/person/<account>")
+@login_required
+def person(account):
+    scope = request.args.get("scope") or "all"
+    with admin_conn().cursor() as cur:
+        data = queries.people_metrics(cur, scope)
+        activity = queries.person_activity(cur, scope, account)
+        months = queries.available_months(cur)
+    who = next((p for p in data["people"] if p["account"] == account), None)
+    if who is None:
+        return "No such account", 404
+    return render_template("person.html", scope=scope, months=months, p=who,
+                           org=data["org"], activity=activity)
+
+
 @app.route("/session/")
 @login_required
 def session_latest():

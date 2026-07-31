@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% set active = 'people' %}
+{% block title %}People &amp; agents · FinopsEra{% endblock %}
+
+{% block topbar_row2 %}
+<div class="topbar-row-2">
+  <form method="get" style="display:contents">
+    <select name="scope" onchange="this.form.submit()">
+      {% for m in months %}
+        <option value="{{ m.value }}" {% if scope == m.value %}selected{% endif %}>{{ m.label }}</option>
+      {% endfor %}
+      <option value="all" {% if scope == 'all' %}selected{% endif %}>All months · full history</option>
+    </select>
+  </form>
+  <span class="mono t3" style="font-size:12px">{{ scope_label }}</span>
+  <span class="note" style="margin-left:auto">
+    Counts work <b>started</b>, not delivered — see the note at the foot.
+  </span>
+</div>
+{% endblock %}
+
+{% block body %}
+<div class="wrap" style="padding-top:28px">
+
+{# ── The four ─────────────────────────────────────────────────────────── #}
+<div class="seams" style="grid-template-columns:repeat(4,1fr);margin-bottom:26px">
+  <div class="metric">
+    <div class="v" data-metal="green">{{ org.autonomy|pct(0) }}</div>
+    <div class="l">Autonomy rate</div>
+    <div class="n">{{ org.autonomous_cost|money }} of {{ org.cost|money }} ran without a
+      human in the loop · {{ org.agents }} agents, {{ org.humans }} people</div>
+  </div>
+  <div class="metric">
+    <div class="v {{ '' if org.cost_per_ticket else 'thin' }}"
+         {% if org.cost_per_ticket %}data-metal="gold"{% endif %}>
+      {{ org.cost_per_ticket|money }}</div>
+    <div class="l">Cost per task</div>
+    <div class="n">across {{ org.tickets|num }} tickets ·
+      {{ org.attributed_pct|pct(0) }} of spend is attributed, so this describes
+      the attributed part only</div>
+  </div>
+  <div class="metric">
+    <div class="v {{ 'warn' if org.rework and org.rework > 40 else '' }}">{{ org.rework|pct(0) }}</div>
+    <div class="l">Rework rate</div>
+    <div class="n">share of build-or-fix work that is fixing. Inferred from the
+      classifier, so directional only</div>
+  </div>
+  <div class="metric">
+    <div class="v">{{ org.tickets|num }}</div>
+    <div class="l">Tickets touched</div>
+    <div class="n">by {{ org.people }} people and agents in this window</div>
+  </div>
+</div>
+
+{# ── People and agents ────────────────────────────────────────────────── #}
+<h2 class="section" style="margin-top:12px">People &amp; agents</h2>
+<div class="card" style="padding:0;overflow:hidden">
+<div class="scroll">
+<table class="data">
+  <thead><tr>
+    <th></th><th>Kind</th>
+    <th class="num">Sessions</th><th class="num">Tickets</th>
+    <th class="num">Cost / ticket</th><th class="num">Rework</th>
+    <th style="width:16%">Share of spend</th><th class="num measured">Spend</th>
+  </tr></thead>
+  <tbody>
+  {% for p in people %}
+    <tr>
+      <td><a href="{{ url_for('person', account=p.account, scope=scope) }}"
+             style="color:inherit">{{ p.name }}</a>
+        {% if p.role %}<div class="note">{{ p.role }}</div>{% endif %}</td>
+      <td><span class="chip" style="{% if p.kind == 'autonomous' %}border-color:var(--green);color:var(--green){% endif %}">
+        {{ 'agent' if p.kind == 'autonomous' else 'seat' }}</span></td>
+      <td class="num t2">{{ p.sessions|num }}</td>
+      <td class="num t2">{{ p.tickets|num }}</td>
+      <td class="num {{ '' if p.cost_per_ticket else 'thin' }}">{{ p.cost_per_ticket|money }}</td>
+      <td class="num">
+        {% if p.rework is none %}<span class="thin">—</span>
+        {% else %}<span class="{{ 'warn' if p.rework > 40 }}">{{ p.rework|pct(0) }}</span>{% endif %}
+      </td>
+      <td>
+        <div class="barmini"><div style="width:{{ p.cost_share }}%;
+             background:{{ 'var(--grad-green)' if p.kind == 'autonomous' else 'var(--grad-gold)' }}"></div></div>
+      </td>
+      <td class="num">{{ p.cost|money }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+</div>
+
+{# ── The caveat, stated where it cannot be missed ─────────────────────── #}
+<div class="empty-note" style="margin-top:26px;max-width:760px">
+  <b>These count work started, not work delivered.</b> DORA measures deployments
+  and failures — events with a definite result. This system observes
+  conversations: nothing here knows whether a pull request merged, a ticket
+  closed, or an incident actually resolved. &ldquo;Cost per task&rdquo; is
+  therefore cost per ticket <i>touched</i>.
+  <div style="margin-top:8px">Closing that gap needs Jira transitions and Git
+  history joined in. Until then these are honest activity measures and not
+  delivery measures, and the difference matters if anyone is judged on them.</div>
+</div>
+
+</div>
+{% endblock %}

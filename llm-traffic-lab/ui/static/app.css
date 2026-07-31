@@ -587,3 +587,21 @@ pre.sql {
 @media (prefers-reduced-motion: no-preference) {
   .btn, .tab, .sid { transition: none; }
 }
+
+/* ─── engineer view ────────────────────────────────────────────────────── */
+/* One metric shape reused by the org row and the people table, so a figure
+ * means the same thing wherever it appears. */
+.metric { display: flex; flex-direction: column; gap: 4px; }
+.metric .v {
+  font-family: var(--font-heading); font-size: 38px; font-weight: 500;
+  line-height: 1; letter-spacing: -.02em;
+}
+.metric .l { font-size: 12.5px; color: var(--text-2); }
+.metric .n { font-size: 11.5px; color: var(--text-3); }
+
+/* A ratio with no trustworthy denominator is greyed rather than hidden: the
+ * reader needs to know the metric exists and is not yet measurable. */
+.thin { color: var(--text-3) !important; }
+
+.barmini { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
+.barmini > div { height: 100%; border-radius: 3px; }
