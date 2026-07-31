@@ -238,3 +238,75 @@ def test_sub_cent_costs_do_not_render_as_zero(client):
     assert money(0) == "$0.0000" or money(0) == "$0.00"
     assert money(140.8578) == "$140.86"
     assert money(99641.5) == "$99,642"
+
+
+# ----------------------------------------------------------------- chat ------
+# Fast checks on the plumbing only. Whether the agent ANSWERS well is a
+# different question and costs two model round trips per case, so it lives in
+# tests/eval_chat.py and is run deliberately.
+
+def test_chat_follows_the_selected_corpus(client):
+    """The chat queried finops unconditionally while the UI defaulted to
+    finops_demo, so every question about a demo persona hit a database where
+    that account does not exist and came back empty -- which reads as the
+    feature being broken rather than as pointing at the wrong data."""
+    with ui_app.app.test_request_context():
+        from flask import session as flask_session
+        flask_session["corpus"] = "live"
+        live = ui_app.readonly_dsn()
+        flask_session["corpus"] = "demo"
+        demo = ui_app.readonly_dsn()
+    assert "dbname=finops " in live or live.endswith("dbname=finops")
+    assert "finops_demo" in demo
+    assert live != demo, "the two corpora must not resolve to one database"
+
+
+def test_chat_never_uses_admin_credentials(client):
+    """Read-only is enforced by Postgres grants; the point of this test is that
+    the chat cannot quietly stop asking for them. Both corpus DSNs must carry
+    the readonly role, never finops_admin."""
+    with ui_app.app.test_request_context():
+        from flask import session as flask_session
+        for corpus in ("live", "demo"):
+            flask_session["corpus"] = corpus
+            dsn = ui_app.readonly_dsn()
+            assert "finops_readonly" in dsn, f"{corpus} DSN is not the readonly role"
+            assert "finops_admin" not in dsn
+
+
+def test_schema_prompt_is_built_from_the_database(db):
+    """The prompt used to carry hand-typed figures that had all gone stale, two
+    of them flatly wrong. A prompt asserting stale numbers teaches the model to
+    answer from the prompt rather than from the data."""
+    with db.cursor() as cur:
+        cur.execute("insert into account_names (account_user, display_name, kind, role) "
+                    "values ('U1','Test Persona','autonomous','Robot') "
+                    "on conflict (account_user) do nothing")
+        db.commit()
+        skill = ui_app.schema_skill(cur)
+    assert "Test Persona" in skill, "roster must come from account_names"
+    assert "cache_read_tokens * " in skill, "the canonical cost expression must be injected"
+    assert "Real conversation turns:" in skill
+    # The figures that rotted last time must not be back as literals.
+    for stale in ("~3518", "144 rows", "has produced ZERO findings"):
+        assert stale not in skill, f"hardcoded stale fact reintroduced: {stale}"
+
+
+def test_schema_prompt_says_when_nothing_is_verified(db):
+    """Zero human tags is the single most important caveat on any activity
+    answer, so the prompt has to state it rather than leave the model to
+    discover it."""
+    with db.cursor() as cur:
+        cur.execute("delete from session_tags")
+        db.commit()
+        skill = ui_app.schema_skill(cur)
+    assert "0 session(s)" in skill and "every activity label is a guess" in skill
+
+
+def test_mutations_are_refused_before_reaching_the_database(client):
+    for sql in ("delete from sessions",
+                "update sessions set turn_count = 0",
+                "drop table sessions",
+                "select 1; delete from sessions"):
+        out, err = ui_app.run_readonly_sql(sql)
+        assert out is None and "Refused" in err, f"not refused: {sql}"
